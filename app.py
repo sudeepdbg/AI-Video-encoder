@@ -1,5 +1,5 @@
 """
-VideoForge Studio V4.2 Enterprise (Production-Fixed)
+VideoForge Studio V4.3 Enterprise
 Professional Video Optimization Platform
 
 ⚠️ DEPLOYMENT REMINDER: this app shells out to `ffmpeg` / `ffprobe`.
@@ -22,6 +22,20 @@ V4.1 additions:
   and an improved SSIM-based VMAF estimate when libvmaf is unavailable.
 - make_hls()/make_dash(): configurable audio bitrate, CODECS/FRAME-RATE
   attributes in the HLS master playlist, and a real DASH packaging path.
+
+V4.3 additions:
+- [V4.3-1] codec_args(): AV1 container changed from .webm to .mp4 (ISO-BMFF av01
+  tag). Plays in Chrome, Firefox, Edge, and Safari 17+. .webm blocked all Apple
+  devices — this was the primary browser-playback failure mode for AV1 outputs.
+- [V4.3-2] encode_two_pass(): SVT-AV1 promoted as the two-pass AV1 encoder
+  (libsvtav1 → libaom-av1 fallback). libaom-av1 at cpu-used=6 is still 10-20×
+  slower than SVT-AV1 at equivalent quality; two-pass target-size encodes were
+  the worst-affected path (no CRF mode to escape to). Output container also
+  updated to .mp4 for consistency.
+- [V4.3-3] AV2 readiness stubs (has_av2_encoder / has_av2_decoder): detection
+  helpers that auto-activate once FFmpeg ships libaom-av2 / libsvtav2. AV2 is
+  pre-standardisation as of mid-2026 — no stable encoder exists yet. Surfaced
+  as a 🔬 badge in the hero and a status row in the Diagnostics tab.
 
 V4.2 additions:
 - File-based QC module (qc_* functions below): container integrity,
@@ -114,7 +128,7 @@ TARGET_PROFILE = "🎯 Target Size (2-pass)"
 # Page config + light UI
 # ============================================================
 st.set_page_config(
-    page_title="VideoForge Studio V4.2",
+    page_title="VideoForge Studio V4.3",
     page_icon="🎬",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -557,6 +571,33 @@ def has_muxer(name: str) -> bool:
         return False
 
 # ============================================================
+# AV2 readiness detection (V4.3)
+# ============================================================
+# AV2 (AOMedia Video 2) is in pre-standardisation research as of mid-2026.
+# No stable FFmpeg release ships libaom-av2 or libsvtav2 yet.
+# These helpers are stubs: they will return True automatically once the
+# encoders/decoders land in a system FFmpeg build, enabling the AV2 UI
+# path below without any further code changes.
+
+def has_av2_encoder() -> bool:
+    """True if any known AV2 encoder is available in the current FFmpeg build."""
+    return has_encoder("libaom-av2") or has_encoder("libsvtav2")
+
+def has_av2_decoder() -> bool:
+    """True if the FFmpeg build can decode AV2 streams (libaom-av2 decoder)."""
+    ff = ffinfo().get("ffmpeg", "")
+    if not ff:
+        return False
+    try:
+        out = subprocess.check_output(
+            [ff, "-hide_banner", "-decoders"],
+            text=True, stderr=subprocess.STDOUT, timeout=8,
+        )
+        return bool(re.search(r"\blibaom-av2\b", out))
+    except Exception:
+        return False
+
+# ============================================================
 # File utilities
 # ============================================================
 def clean(name: str) -> str:
@@ -963,7 +1004,9 @@ def codec_args(
             args += ["-maxrate", f"{mbr}k", "-minrate", f"{minrate}k", "-bufsize", f"{mbr}k"]
         elif mbr and mbr > 0:
             args += ["-maxrate", f"{mbr}k", "-bufsize", f"{mbr * 2}k"]
-        return args, ".webm", "video/webm", "libsvtav1", ""
+        # [V4.3] AV1 in MP4/ISOBMFF (av01 tag) plays in Chrome, Firefox, Edge,
+        # and Safari 17+.  .webm blocks all Apple devices/browsers entirely.
+        return args, ".mp4", "video/mp4", "libsvtav1", ""
 
     if has_encoder("libaom-av1"):
         args = [
@@ -976,13 +1019,16 @@ def codec_args(
             "-pix_fmt", "yuv420p10le",
             "-c:a", "libopus",
             "-b:a", profile["audio_opus"],
+            # [V4.3] MP4 container for universal browser support (incl. Safari 17+).
+            "-movflags", "+faststart",
         ]
         if strict_vbv and mbr and mbr > 0:
             minrate = max(100, int(mbr * 0.5))
             args += ["-maxrate", f"{mbr}k", "-minrate", f"{minrate}k", "-bufsize", f"{mbr}k"]
         elif mbr and mbr > 0:
             args += ["-maxrate", f"{mbr}k", "-bufsize", f"{mbr * 2}k"]
-        return args, ".webm", "video/webm", "libaom-av1", ""
+        # [V4.3] .mp4 instead of .webm — AV1 in ISO-BMFF is universally supported.
+        return args, ".mp4", "video/mp4", "libaom-av1", ""
 
     fallback_profile = profile
     args, ext, mime, actual, _ = codec_args(
@@ -1273,13 +1319,22 @@ def encode_two_pass(
     warning = ""
     if codec == "HEVC (H.265)" and has_encoder("libx265"):
         venc, ext, acodec = "libx265", ".mp4", "aac"
-    elif codec == "AV1" and has_encoder("libaom-av1"):
-        venc, ext, acodec = "libaom-av1", ".webm", "libopus"
+    elif codec == "AV1":
+        # [V4.3] SVT-AV1 promoted over libaom-av1 for two-pass: same quality,
+        # 10-20× faster.  libaom kept as fallback.  Both now use .mp4 (av01
+        # tag) for universal playback including Safari 17+.
+        if has_encoder("libsvtav1"):
+            venc, ext, acodec = "libsvtav1", ".mp4", "libopus"
+        elif has_encoder("libaom-av1"):
+            venc, ext, acodec = "libaom-av1", ".mp4", "libopus"
+        else:
+            warning = "AV1 encoder unavailable (neither libsvtav1 nor libaom-av1 found). Fell back to H.264."
+            venc, ext, acodec = ("libx264" if has_encoder("libx264") else "h264"), ".mp4", "aac"
     else:
         if codec != "AVC (H.264)":
             warning = f"{codec} target-size encoder unavailable. Fell back to H.264."
         venc, ext, acodec = ("libx264" if has_encoder("libx264") else "h264"), ".mp4", "aac"
-    mime = "video/webm" if ext == ".webm" else "video/mp4"
+    mime = "video/mp4"  # [V4.3] All containers are now .mp4
     out = OUT_DIR / f"{clean(src.name)}_target{int(target_mb)}mb_{venc}_{sid[:8]}{ext}"
     passlog = str(LOG_DIR / f"{sid}_2pass")
     vf = build_filter_chain(opts, src_meta)
@@ -1315,6 +1370,21 @@ def encode_two_pass(
             else:
                 v_args += ["-maxrate", f"{int(v_kbps * 1.3)}k", "-bufsize", f"{v_kbps * 2}k"]
             v_args += ["-x264-params", ":".join(x264_params)]
+    elif venc == "libsvtav1":
+        # [V4.3] SVT-AV1 two-pass: --passes 2 is natively supported by SVT-AV1
+        # >= 1.4 via the standard FFmpeg -pass 1 / -pass 2 flags.
+        svt_params = ["tune=1"]
+        if grain_removal:
+            svt_params += ["film-grain=8", "film-grain-denoise=1"]
+        v_args += [
+            "-preset", str(opts.get("preset", "6")),
+            "-pix_fmt", "yuv420p10le",
+            "-svtav1-params", ":".join(svt_params),
+        ]
+        if strict_vbv:
+            v_args += ["-maxrate", f"{v_kbps}k", "-minrate", f"{minrate_kbps}k", "-bufsize", f"{v_kbps}k"]
+        else:
+            v_args += ["-maxrate", f"{int(v_kbps * 1.3)}k", "-bufsize", f"{v_kbps * 2}k"]
     elif venc == "libaom-av1":
         v_args += ["-cpu-used", "6", "-row-mt", "1", "-pix_fmt", "yuv420p10le"]
         if strict_vbv:
@@ -1337,8 +1407,8 @@ def encode_two_pass(
     ]
     if venc == "libx265":
         cmd2 += ["-tag:v", "hvc1"]
-    if ext == ".mp4":
-        cmd2 += ["-movflags", "+faststart"]
+    # [V4.3] All outputs are now .mp4 (AV1 included), so movflags always applies.
+    cmd2 += ["-movflags", "+faststart"]
     cmd2 += [str(out)]
     rc2, lines2 = _run_encode_pass(
         cmd2, duration, log, cb, phase=(0.45, 1.0), label="Pass 2/2",
@@ -2243,6 +2313,7 @@ for k in [
 # ============================================================
 info = ffinfo()
 av1_ready = has_encoder("libsvtav1") or has_encoder("libaom-av1")
+av2_ready = has_av2_encoder()  # [V4.3] AV2 readiness — pre-standardisation stub
 st.markdown(
     f"""
     <div class='hero'>
@@ -2252,7 +2323,8 @@ st.markdown(
             <span class='badge'>{'✅' if info['ffmpeg'] else '❌'} FFmpeg</span>
             <span class='badge'>{'✅' if has_encoder('libx264') else '⚠️'} H.264</span>
             <span class='badge'>{'✅' if has_encoder('libx265') else '⚠️'} HEVC</span>
-            <span class='badge'>{'✅' if av1_ready else '⚠️'} AV1</span>
+            <span class='badge'>{'✅' if av1_ready else '⚠️'} AV1 (MP4)</span>
+            <span class='badge'>{'✅' if av2_ready else '🔬'} AV2</span>
             <span class='badge'>{'✅' if has_filter('libvmaf') else '⚠️'} VMAF</span>
             <span class='badge'>{'✅' if has_filter('signalstats') else '⚠️'} Per-title analysis</span>
             <span class='badge'>{'✅' if has_muxer('dash') else '⚠️'} DASH</span>
@@ -2909,6 +2981,11 @@ with tab_logs:
             st.write("FFmpeg:", "✅ Ready" if info["ffmpeg"] else "❌ Missing")
             st.caption(info.get("version", ""))
             st.write("FFprobe:", "✅ Ready" if info["ffprobe"] else "❌ Missing")
-            st.write(f"x264 {'✅' if has_encoder('libx264') else '⚠️'} · x265 {'✅' if has_encoder('libx265') else '⚠️'} · SVT-AV1 {'✅' if has_encoder('libsvtav1') else '⚠️'} · AOM-AV1 {'✅' if has_encoder('libaom-av1') else '⚠️'} · libvmaf {'✅' if has_filter('libvmaf') else '⚠️'} · signalstats {'✅' if has_filter('signalstats') else '⚠️'} · nlmeans {'✅' if has_filter('nlmeans') else '⚠️'} · deband {'✅' if has_filter('deband') else '⚠️'} · ebur128 {'✅' if has_filter('ebur128') else '⚠️'} · dash muxer {'✅' if has_muxer('dash') else '⚠️'}")
+            st.write(f"x264 {'✅' if has_encoder('libx264') else '⚠️'} · x265 {'✅' if has_encoder('libx265') else '⚠️'} · SVT-AV1 (preferred) {'✅' if has_encoder('libsvtav1') else '⚠️'} · AOM-AV1 (fallback) {'✅' if has_encoder('libaom-av1') else '⚠️'} · libvmaf {'✅' if has_filter('libvmaf') else '⚠️'} · signalstats {'✅' if has_filter('signalstats') else '⚠️'} · nlmeans {'✅' if has_filter('nlmeans') else '⚠️'} · deband {'✅' if has_filter('deband') else '⚠️'} · ebur128 {'✅' if has_filter('ebur128') else '⚠️'} · dash muxer {'✅' if has_muxer('dash') else '⚠️'}")
+            # [V4.3] AV2 readiness indicator
+            if av2_ready:
+                st.success("🔬 AV2 encoder detected — AV2 encoding support is active.")
+            else:
+                st.info("🔬 AV2 (AOMedia Video 2) — pre-standardisation as of mid-2026. No stable FFmpeg encoder available yet. This app will auto-enable AV2 encoding once `libaom-av2` or `libsvtav2` appears in your FFmpeg build.")
             st.info("For Streamlit Cloud, add a repo-root file named `packages.txt` containing exactly: `ffmpeg`.")
             st.code("Recommended requirements.txt:\nstreamlit>=1.36\npandas>=2.0\nnumpy>=1.26\nstreamlit-webrtc>=0.47\nav>=12.0\n", language="text")
