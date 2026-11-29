@@ -203,38 +203,10 @@ python3 -m unittest -v test_videoforge
 - libvmaf uses its default (1080p-trained) model at every resolution.
 - **Not tested by the author:** Streamlit Community Cloud; real browsers (layout, dark mode, actual video playback — only the page logic was tested with a headless DOM), Windows, macOS, Python 3.9–3.11, real libvmaf scoring, HDR→SDR. Developed on Linux, Python 3.12, FFmpeg 6.1. Please report anything that misbehaves.
 
----
-
-## What changed vs. the Streamlit version (V4.3 → V5.0)
-
-**Fixed**
-- **DASH packaging failed with the app's own default ladder** (3 of 9 source/ladder combinations worked; now 9 of 9) — FFmpeg's DASH writer rejects rungs whose aspect ratio differs by rounding.
-- **VMAF for sampled clips compared the wrong part of the source**, so the VMAF-targeted CRF search and per-title ladders returned unreliable results.
-- AV1 exact-size mode could never start (x264 preset names passed to SVT-AV1).
-- HLS/DASH produced High-10 streams for 10-bit sources, with unaligned segments and a wrong `CODECS` tag.
-- Switching codec kept the previous codec's CRF (AV1's 34 carried into H.264).
-- The encode timeout never fired if FFmpeg went silent; uploads were re-saved on every UI rerun; preset import accepted arbitrary keys.
-
-**New** — no Streamlit/pip dependencies; cancellable jobs; Auto-CRF mode; closed-loop exact-size mode; 8-bit compatibility switch; container allow-list; multi-core VMAF; CLI.
-
-**Kept** — the Streamlit UI (`app.py`), now with the same engine fixes. **Removed** — `.streamlit/config.toml` (optional; add it back only if you need a custom upload limit).
 
 ---
 
-## Updating your GitHub repo
 
-**Files to add / replace at the repo root:** `videoforge.py` (new), `app.py` (replace — it contains the fixes), `README.md` (replace; your existing file is `Readme.md` — paste the content into it, or delete it, so you don't end up with two), `test_videoforge.py` and `.gitignore` (new, optional).
-
-**Leave unchanged:** `packages.txt` and `requirements.txt`, so your Streamlit deployment keeps working. If you don't need Streamlit at all, you may delete `app.py`, `packages.txt` and `requirements.txt`.
-
-Do it on a branch, try one real video, then merge:
-
-```bash
-git checkout -b v5
-python3 videoforge.py doctor            # FFmpeg + feature check
-python3 videoforge.py serve --open      # try the standalone app
-streamlit run app.py                    # (optional) try the Streamlit edition
-```
 
 ---
 
