@@ -1,0 +1,4059 @@
+#!/usr/bin/env python3
+"""
+VideoForge Studio 5.0 — local video optimization in ONE file.
+Standard library only. Needs Python 3.9+ and FFmpeg (with ffprobe) on your PATH.
+
+    python videoforge.py serve --open             # local web app  → http://127.0.0.1:8765
+    python videoforge.py encode in.mp4 --mode target --size 25
+    python videoforge.py encode in.mp4 --mode auto --vmaf 93
+    python videoforge.py qc in.mp4 --spec broadcast
+    python videoforge.py abr in.mp4 --format both
+    python videoforge.py metrics reference.mp4 encoded.mp4
+    python videoforge.py sweep in.mp4 --codec h264
+    python videoforge.py doctor                   # what this FFmpeg build supports
+    python videoforge.py --help
+
+File map (search for the banner comments):  FFmpeg engine → tasks → web server → web UI → CLI.
+
+Created using Anthropic Claude. Keep on internal versions until a human has reviewed and
+verified the content.
+"""
+
+import argparse
+import csv
+import json
+import math
+import mimetypes
+import os
+import queue
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+import webbrowser
+import zipfile
+from collections import deque
+from datetime import datetime
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+__version__ = "5.0"
+
+# The engine, task and server sections reference each other as C.<name> / P.<name> (they were
+# separate modules before being merged); in this single file both simply mean "this module".
+C = P = sys.modules[__name__]
+
+
+# ============================================================================
+# 1/5  FFmpeg ENGINE — probe, encode, two-pass, VMAF, ladders, HLS/DASH, QC
+# ============================================================================
+
+# ============================================================
+# Paths + cleanup
+# ============================================================
+WORK = Path(os.getenv("VIDEOFORGE_WORK_DIR", "work")).resolve()
+IN_DIR = WORK / "inputs"
+OUT_DIR = WORK / "outputs"
+LOG_DIR = WORK / "logs"
+for _d in (IN_DIR, OUT_DIR, LOG_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+TARGET_PROFILE = "🎯 Target Size (2-pass)"
+
+
+def cleanup_old_files(folder: Path, max_age_hours: int = 12) -> None:
+    cutoff = time.time() - max_age_hours * 3600
+    for p in folder.glob("*"):
+        try:
+            if p.is_file() and p.stat().st_mtime < cutoff:
+                p.unlink()
+            elif p.is_dir() and p.stat().st_mtime < cutoff:
+                shutil.rmtree(p, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def cleanup_all() -> None:
+    """Retention: inputs/outputs 12 h, logs 48 h (override with VIDEOFORGE_RETENTION_HOURS)."""
+    hrs = int(os.getenv("VIDEOFORGE_RETENTION_HOURS", "12"))
+    cleanup_old_files(IN_DIR, hrs)
+    cleanup_old_files(OUT_DIR, hrs)
+    cleanup_old_files(LOG_DIR, max(48, hrs))
+
+
+# ============================================================
+# Cooperative cancellation
+# ============================================================
+class JobCancelled(BaseException):
+    """Raised inside a worker when its job is cancelled. BaseException on purpose: the engine has
+    broad `except Exception` handlers that must not swallow a cancellation."""
+
+
+class CancelToken:
+    def __init__(self) -> None:
+        self.cancelled = False
+        self._procs: set = set()
+        self._lock = threading.Lock()
+
+    def add(self, proc: "subprocess.Popen") -> None:
+        with self._lock:
+            self._procs.add(proc)
+            dead_on_arrival = self.cancelled
+        if dead_on_arrival:
+            self._kill(proc)
+
+    def discard(self, proc: "subprocess.Popen") -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    @staticmethod
+    def _kill(proc: "subprocess.Popen") -> None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled = True
+            procs = list(self._procs)
+        for p in procs:
+            self._kill(p)
+
+
+_TLS = threading.local()
+
+
+def set_cancel_token(token: Optional[CancelToken]) -> None:
+    """Bind a token to the CURRENT thread; every ffmpeg process it starts becomes killable."""
+    _TLS.token = token
+
+
+def _register_proc(proc: "subprocess.Popen") -> None:
+    tok = getattr(_TLS, "token", None)
+    if tok is not None:
+        tok.add(proc)
+
+
+def _raise_if_cancelled() -> None:
+    tok = getattr(_TLS, "token", None)
+    if tok is not None and tok.cancelled:
+        raise JobCancelled()
+
+
+def _run_capture(cmd: List[str], timeout: Optional[float] = None, **_ignored: Any) -> "subprocess.CompletedProcess":
+    """subprocess.run replacement: stdout+stderr captured, stdin detached, killable via CancelToken."""
+    _raise_if_cancelled()
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace",
+    )
+    _register_proc(proc)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    finally:
+        tok = getattr(_TLS, "token", None)
+        if tok is not None:
+            tok.discard(proc)
+    _raise_if_cancelled()
+    return subprocess.CompletedProcess(cmd, proc.returncode, out)
+
+
+# ============================================================
+# FFmpeg detection
+# ============================================================
+@lru_cache(maxsize=1)
+def ffinfo() -> Dict[str, str]:
+    ff = shutil.which("ffmpeg")
+    fp = shutil.which("ffprobe")
+    d = {
+        "ffmpeg": ff or "",
+        "ffprobe": fp or "",
+        "version": "",
+        "encoders": "",
+        "filters": "",
+        "muxers": "",
+        "decoders": "",
+    }
+    if ff:
+        try:
+            d["version"] = subprocess.check_output(
+                [ff, "-version"],
+                text=True,
+                stderr=subprocess.STDOUT,
+                timeout=5,
+            ).splitlines()[0]
+            d["encoders"] = subprocess.check_output(
+                [ff, "-hide_banner", "-encoders"],
+                text=True,
+                stderr=subprocess.STDOUT,
+                timeout=8,
+            )
+            d["filters"] = subprocess.check_output(
+                [ff, "-hide_banner", "-filters"],
+                text=True,
+                stderr=subprocess.STDOUT,
+                timeout=8,
+            )
+            # [V5-9] muxers/decoders are cached here too — has_muxer()/has_av2_decoder() used to
+            # spawn a fresh ffmpeg process every time they were called (several times per rerun).
+            d["muxers"] = subprocess.check_output(
+                [ff, "-hide_banner", "-muxers"], text=True, stderr=subprocess.STDOUT, timeout=8,
+            )
+            d["decoders"] = subprocess.check_output(
+                [ff, "-hide_banner", "-decoders"], text=True, stderr=subprocess.STDOUT, timeout=8,
+            )
+        except Exception as e:
+            d["version"] = f"detection error: {e}"
+    return d
+
+
+def has_encoder(name: str) -> bool:
+    encoders = ffinfo().get("encoders", "") or ""
+    return bool(name) and bool(re.search(rf"\b{re.escape(name)}\b", encoders))
+
+
+def has_filter(name: str) -> bool:
+    filters = ffinfo().get("filters", "") or ""
+    return bool(name) and bool(re.search(rf"\b{re.escape(name)}\b", filters))
+
+
+def has_muxer(name: str) -> bool:
+    """Used to verify the ffmpeg build has e.g. the `dash` muxer before attempting packaging."""
+    muxers = ffinfo().get("muxers", "") or ""
+    return bool(name) and bool(re.search(rf"\b{re.escape(name)}\b", muxers))
+
+# ============================================================
+# AV2 readiness detection (V4.3)
+# ============================================================
+# AV2 (AOMedia Video 2) is in pre-standardisation research as of mid-2026.
+# No stable FFmpeg release ships libaom-av2 or libsvtav2 yet.
+# These helpers are stubs: they will return True automatically once the
+# encoders/decoders land in a system FFmpeg build, enabling the AV2 UI
+# path below without any further code changes.
+
+def has_av2_encoder() -> bool:
+    """True if any known AV2 encoder is available in the current FFmpeg build."""
+    return has_encoder("libaom-av2") or has_encoder("libsvtav2")
+
+def has_av2_decoder() -> bool:
+    """True if the FFmpeg build can decode AV2 streams (libaom-av2 decoder)."""
+    return bool(re.search(r"\blibaom-av2\b", ffinfo().get("decoders", "") or ""))
+
+# ============================================================
+# File utilities
+# ============================================================
+def clean(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(name).stem)[:70] or "video"
+
+
+# Containers we accept. ffmpeg decides how to read a file from its CONTENT, not its
+# extension, so without this check a file named clip.mp4 that is really an HLS playlist
+# or concat script could make ffmpeg open other local files or URLs (LFI/SSRF).
+SAFE_CONTAINERS = {
+    "mov", "mp4", "m4a", "3gp", "3g2", "mj2", "matroska", "webm",
+    "avi", "mpegts", "mpeg", "flv", "ogg", "asf",
+}
+
+
+def validate_upload(p: Path, kind: str = "video") -> Optional[str]:
+    """Return an error message if the file isn't what its extension claims, else None."""
+    if kind == "image":
+        try:
+            head = p.read_bytes()[:16]
+        except Exception:
+            return "unreadable image file"
+        is_png = head.startswith(b"\x89PNG\r\n\x1a\n")
+        is_jpg = head.startswith(b"\xff\xd8\xff")
+        is_webp = head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+        if not (is_png or is_jpg or is_webp):
+            return "not a valid PNG / JPEG / WebP image"
+        try:   # optional deeper check when Pillow happens to be installed
+            from PIL import Image
+            with Image.open(p) as im:
+                im.verify()
+        except ImportError:
+            pass
+        except Exception:
+            return "not a valid image file"
+        return None
+    if not ffinfo()["ffprobe"]:
+        return "ffprobe is not installed"
+    data = probe(p)
+    fmt = (data or {}).get("format") or {}
+    if not fmt:
+        return "unreadable or corrupt media file"
+    tokens = {t.strip() for t in str(fmt.get("format_name", "")).split(",")}
+    if not tokens & SAFE_CONTAINERS:
+        return f"container '{fmt.get('format_name', '?')}' is not an accepted media container"
+    return None
+
+
+@lru_cache(maxsize=512)
+def probe_cached(path_str: str, mtime: float, size: int) -> Dict[str, Any]:
+    if not ffinfo()["ffprobe"]:
+        return {}
+    try:
+        out = subprocess.check_output(
+            [
+                ffinfo()["ffprobe"],
+                "-v", "error",
+                "-show_streams",
+                "-show_format",
+                "-print_format", "json",
+                path_str,
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,   # [V5-8] warnings on stderr used to corrupt the JSON
+            timeout=25,
+        )
+        return json.loads(out)
+    except Exception:
+        return {}
+
+
+def probe(p: Path) -> Dict[str, Any]:
+    try:
+        st_info = p.stat()
+        return probe_cached(str(p), st_info.st_mtime, st_info.st_size)
+    except Exception:
+        return {}
+
+
+def frac(v: str) -> float:
+    try:
+        a, b = v.split("/")
+        return round(float(a) / float(b), 3) if float(b) else 0.0
+    except Exception:
+        return 0.0
+
+
+def infer_bit_depth(stream: Dict[str, Any]) -> int:
+    raw = stream.get("bits_per_raw_sample")
+    if raw:
+        try:
+            return int(raw)
+        except Exception:
+            pass
+    pix = (stream.get("pix_fmt") or "").lower()
+    if "16" in pix or pix.startswith("p016"):
+        return 16
+    if "12" in pix:
+        return 12
+    if "10" in pix or pix.startswith("p010"):
+        return 10
+    return 8
+
+
+def media(p: Path) -> Dict[str, Any]:
+    d = probe(p)
+    fmt = d.get("format", {}) if d else {}
+    v, a = {}, {}
+    for s in d.get("streams", []):
+        if s.get("codec_type") == "video" and not v:
+            v = s
+        if s.get("codec_type") == "audio" and not a:
+            a = s
+    size = p.stat().st_size if p.exists() else int(fmt.get("size", 0) or 0)
+    return {
+        "duration": float(fmt.get("duration", 0) or 0),
+        "size_mb": size / 1048576,
+        "size_bytes": size,
+        "bitrate_kbps": int(fmt.get("bit_rate", 0) or 0) / 1000,
+        "width": int(v.get("width", 0) or 0),
+        "height": int(v.get("height", 0) or 0),
+        "fps": frac(v.get("avg_frame_rate", "0/1")),
+        "vcodec": v.get("codec_name", "unknown"),
+        "pix_fmt": v.get("pix_fmt", ""),
+        "color_space": v.get("color_space", "") or "",
+        "color_transfer": v.get("color_transfer", "") or "",
+        "color_primaries": v.get("color_primaries", "") or "",
+        "bit_depth": infer_bit_depth(v),
+        "has_audio": bool(a),
+        "acodec": a.get("codec_name", ""),
+        "channels": int(a.get("channels", 0) or 0),
+        "sample_rate": int(a.get("sample_rate", 0) or 0),
+    }
+
+# ============================================================
+# Source analysis
+# ============================================================
+def detect_hdr(meta: Dict[str, Any]) -> bool:
+    transfer = (meta.get("color_transfer") or "").lower()
+    primaries = (meta.get("color_primaries") or "").lower()
+    color_space = (meta.get("color_space") or "").lower()
+    if any(k in transfer for k in ["smpte2084", "arib-std-b67", "pq", "hlg"]):
+        return True
+    if "bt2020" in primaries and any(k in transfer for k in ["smpte2084", "arib-std-b67"]):
+        return True
+    if "bt2020" in color_space and any(k in transfer for k in ["smpte2084", "arib-std-b67"]):
+        return True
+    return False
+
+
+def recommend_interpolation(meta: Dict[str, Any]) -> Tuple[bool, str]:
+    fps = meta.get("fps", 0)
+    if fps >= 50:
+        return False, f"Source is already {fps:.2f} fps. Interpolation is not recommended."
+    if fps < 24:
+        return True, f"Source is {fps:.2f} fps. Interpolation can improve smoothness."
+    return True, f"Source is {fps:.2f} fps. Interpolation is optional."
+
+# ============================================================
+# Profiles
+# ============================================================
+PROFILES = {
+    "📦 Smallest File": {
+        "desc": "Maximum compression for storage/upload. Higher CRF, smaller file, lower visual fidelity.",
+        "av1": {"crf": 38, "preset": "6", "mbr_720p": 1500, "mbr_1080p": 2500},
+        "hevc": {"crf": 30, "preset": "medium"},
+        "h264": {"crf": 30, "preset": "medium"},
+        "audio_aac": "96k",
+        "audio_opus": "64k",
+        "default_codec": "AV1",
+    },
+    "⚖️ Balanced": {
+        "desc": "Recommended default. Good compression with strong visual quality.",
+        "av1": {"crf": 34, "preset": "6", "mbr_720p": 2200, "mbr_1080p": 3500},
+        "hevc": {"crf": 27, "preset": "medium"},
+        "h264": {"crf": 26, "preset": "medium"},
+        "audio_aac": "128k",
+        "audio_opus": "96k",
+        "default_codec": "AV1",
+    },
+    "🎥 High Quality": {
+        "desc": "Visually high-quality output. Lower CRF, larger file.",
+        "av1": {"crf": 28, "preset": "5", "mbr_720p": 3500, "mbr_1080p": 6000},
+        "hevc": {"crf": 22, "preset": "slow"},
+        "h264": {"crf": 20, "preset": "slow"},
+        "audio_aac": "192k",
+        "audio_opus": "128k",
+        "default_codec": "HEVC (H.265)",
+    },
+    "🏆 Archive Master": {
+        "desc": "Near-lossless archive. Very large files.",
+        "av1": {"crf": 22, "preset": "4", "mbr_720p": 0, "mbr_1080p": 0},
+        "hevc": {"crf": 18, "preset": "slow"},
+        "h264": {"crf": 16, "preset": "slow"},
+        "audio_aac": "256k",
+        "audio_opus": "160k",
+        "default_codec": "HEVC (H.265)",
+    },
+    "⚡ Fast Encode": {
+        "desc": "Speed-optimized H.264 for quick delivery.",
+        "av1": {"crf": 35, "preset": "8", "mbr_720p": 2500, "mbr_1080p": 4000},
+        "hevc": {"crf": 28, "preset": "veryfast"},
+        "h264": {"crf": 26, "preset": "veryfast"},
+        "audio_aac": "128k",
+        "audio_opus": "96k",
+        "default_codec": "AVC (H.264)",
+    },
+    "📱 Social Media": {
+        "desc": "Optimized for social and mobile platforms.",
+        "av1": {"crf": 32, "preset": "6", "mbr_720p": 2500, "mbr_1080p": 4500},
+        "hevc": {"crf": 26, "preset": "fast"},
+        "h264": {"crf": 24, "preset": "fast"},
+        "audio_aac": "128k",
+        "audio_opus": "96k",
+        "default_codec": "AVC (H.264)",
+    },
+    TARGET_PROFILE: {
+        "desc": "Hit an exact output file size using real two-pass bitrate encoding. Best for fixed upload caps.",
+        "audio_aac": "128k",
+        "audio_opus": "96k",
+        "default_codec": "AVC (H.264)",
+    },
+}
+
+
+def map_slider_to_profile(goal: int) -> str:
+    if goal <= 20:
+        return "🏆 Archive Master"
+    if goal <= 40:
+        return "🎥 High Quality"
+    if goal <= 65:
+        return "⚖️ Balanced"
+    if goal <= 85:
+        return "📱 Social Media"
+    return "📦 Smallest File"
+
+# ============================================================
+# Filter chain
+# ============================================================
+def build_filter_chain(opts: Dict[str, Any], src_meta: Dict[str, Any]) -> str:
+    """
+    Enterprise note on ordering: grain removal / denoise run first (clean the
+    signal before anything else touches it), then debanding (needs a clean,
+    not-yet-recompressed image to find gradients), then deblock/HDR-SDR/color,
+    then geometry (scale), then sharpen (should be the last thing before
+    encode so it isn't softened by a later resize), then interpolation last.
+    """
+    f: List[str] = []
+    grain_removal = opts.get("grain_removal")
+    codec = opts.get("codec", "")
+    if grain_removal:
+        uses_svt_fgs = (codec == "AV1" and has_encoder("libsvtav1"))
+        if not uses_svt_fgs:
+            if has_filter("nlmeans"):
+                f.append("nlmeans=s=3:p=7:r=5")
+            else:
+                f.append("hqdn3d=4:3:5:4")
+    if opts.get("denoise"):
+        f.append("hqdn3d=2:2:4:4")
+    if opts.get("deband"):
+        if has_filter("deband"):
+            f.append("deband=range=16:1thr=0.02:2thr=0.02:3thr=0.02:4thr=0.02:blur=1")
+        elif has_filter("f3kdb"):
+            f.append("f3kdb=range=15")
+    if opts.get("deblock") and has_filter("deblock"):
+        f.append("deblock")
+    if opts.get("hdr_sdr") and detect_hdr(src_meta):
+        if has_filter("zscale") and has_filter("tonemap"):
+            f.append(
+                "zscale=transfer=linear:npl=100,"
+                "tonemap=tonemap=hable:desat=0,"
+                "zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=tv,"
+                "format=yuv420p"
+            )
+        else:
+            f.append("format=yuv420p")
+    if opts.get("color"):
+        f.append("eq=contrast=1.06:saturation=1.10")
+    scale_to = opts.get("scale_to", "Source")
+    if scale_to and scale_to != "Source":
+        h = int(scale_to.replace("p", ""))
+        f.append(f"scale=-2:{h}:flags=lanczos")
+    if opts.get("sharpen"):
+        f.append("unsharp=5:5:0.4:3:3:0.2")
+    if opts.get("interp") and src_meta.get("fps", 0) < 50:
+        f.append("minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1")
+    return ",".join(f)
+
+# ============================================================
+# Codec args
+# ============================================================
+def _gop_size(src_meta: Dict[str, Any]) -> int:
+    """
+    ~2s closed GOP aligned to source fps. A fixed, moderate GOP (rather than
+    each encoder's own default, which can be 250 frames / ~10s at 25fps)
+    keeps files seekable, keeps HLS/ABR segment boundaries clean, and caps
+    how much damage a single bad scene-cut decision can do to a segment.
+    """
+    fps = src_meta.get("fps", 0) or 30
+    return max(24, int(round(fps * 2)))
+
+
+def codec_args(
+    codec: str,
+    crf: int,
+    preset: str,
+    profile: Dict[str, Any],
+    src_meta: Dict[str, Any],
+    content_tune: str = "Auto",
+    maxrate_kbps: Optional[int] = None,
+    grain_removal: bool = False,
+    strict_vbv: bool = False,
+    ten_bit: bool = True,
+) -> Tuple[List[str], str, str, str, str]:
+    """
+    content_tune: "Auto" (default psy/AQ tuning), "Film / live-action",
+    "Animation", "Screen / UGC-graphics", or "Grain-heavy". Mirrors the
+    scene-based tuning presets that dedicated CAE encoders (Aurora4/5/1)
+    expose, approximated here with the equivalent open x264/x265/SVT-AV1
+    flags.
+    Enterprise rate-control ("secret sauce") applied unconditionally for
+    x264/x265/SVT-AV1 below: aq-mode=3, higher psy-rd, deeper B-frame/
+    lookahead window (ref=6, bframes=8, b-adapt=2, rc-lookahead=40,
+    scenecut=40).
+    """
+    width = src_meta.get("width", 1280)
+    mbr_key = "mbr_1080p" if width >= 1500 else "mbr_720p"
+    gop = _gop_size(src_meta)
+
+    if codec == "AVC (H.264)":
+        enc = "libx264" if has_encoder("libx264") else "h264"
+        args = [
+            "-c:v", enc,
+            "-preset", preset,
+            "-crf", str(crf),
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", profile["audio_aac"],
+            "-movflags", "+faststart",
+        ]
+        if enc == "libx264":
+            args += ["-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "40"]
+            x264_params = [
+                "aq-mode=3", "aq-strength=1.1",
+                "ref=6", "bframes=8", "b-adapt=2",
+                "rc-lookahead=40", "scenecut=40",
+            ]
+            if content_tune == "Animation":
+                args += ["-tune", "animation"]
+            elif content_tune == "Screen / UGC-graphics":
+                x264_params += ["psy-rd=0.4,0.0"]
+            elif content_tune == "Grain-heavy":
+                args += ["-tune", "grain"]
+                x264_params += ["psy-rd=1.0,0.2"]
+            else:
+                x264_params += ["psy-rd=1.0,0.2"]
+            if strict_vbv and maxrate_kbps:
+                minrate = max(100, int(maxrate_kbps * 0.5))
+                x264_params += ["nal-hrd=cbr"]
+                args += [
+                    "-maxrate", f"{maxrate_kbps}k",
+                    "-minrate", f"{minrate}k",
+                    "-bufsize", f"{maxrate_kbps}k",
+                ]
+            elif maxrate_kbps:
+                args += ["-maxrate", f"{maxrate_kbps}k", "-bufsize", f"{maxrate_kbps * 2}k"]
+            args += ["-x264-params", ":".join(x264_params)]
+        return args, ".mp4", "video/mp4", enc, ""
+
+    if codec == "HEVC (H.265)":
+        enc = "libx265" if has_encoder("libx265") else "hevc"
+        pix_fmt = "yuv420p10le" if (enc == "libx265" and ten_bit) else "yuv420p"
+        args = [
+            "-c:v", enc,
+            "-preset", preset,
+            "-crf", str(crf),
+            "-pix_fmt", pix_fmt,
+            "-c:a", "aac",
+            "-b:a", profile["audio_aac"],
+            "-movflags", "+faststart",
+        ]
+        if enc == "libx265":
+            x265_params = [
+                "log-level=error",
+                "repeat-headers=1",
+                f"keyint={gop}",
+                f"min-keyint={gop}",
+                "aq-mode=3",
+                "aq-strength=1.1",
+                "psy-rd=1.0",
+                "psy-rdoq=1.0",
+                "ref=6",
+                "bframes=8",
+                "b-adapt=2",
+                "b-pyramid=1",
+                "rc-lookahead=40",
+                "scenecut=40",
+            ]
+            if content_tune == "Grain-heavy":
+                x265_params.append("rd=4")
+            if strict_vbv and maxrate_kbps:
+                x265_params += [
+                    "hrd=1",
+                    f"vbv-maxrate={maxrate_kbps}",
+                    f"vbv-bufsize={maxrate_kbps}",
+                ]
+            elif maxrate_kbps:
+                x265_params += [f"vbv-maxrate={maxrate_kbps}", f"vbv-bufsize={maxrate_kbps * 2}"]
+            args += ["-tag:v", "hvc1", "-x265-params", ":".join(x265_params)]
+        return args, ".mp4", "video/mp4", enc, ""
+
+    av1_cfg = profile["av1"]
+    av1_pix = "yuv420p10le" if ten_bit else "yuv420p"
+    mbr = av1_cfg.get(mbr_key, 0)
+    if has_encoder("libsvtav1"):
+        svt_params = [f"tune={0 if content_tune == 'Grain-heavy' else 1}"]
+        if grain_removal:
+            svt_params += ["film-grain=8", "film-grain-denoise=1"]
+        elif content_tune == "Grain-heavy":
+            svt_params.append("film-grain=8")
+        args = [
+            "-c:v", "libsvtav1",
+            "-crf", str(crf),
+            "-preset", str(av1_cfg["preset"]),
+            "-g", str(gop),
+            "-pix_fmt", av1_pix,
+            "-svtav1-params", ":".join(svt_params),
+            "-c:a", "libopus",
+            "-b:a", profile["audio_opus"],
+        ]
+        if strict_vbv and mbr and mbr > 0:
+            minrate = max(100, int(mbr * 0.5))
+            args += ["-maxrate", f"{mbr}k", "-minrate", f"{minrate}k", "-bufsize", f"{mbr}k"]
+        elif mbr and mbr > 0:
+            args += ["-maxrate", f"{mbr}k", "-bufsize", f"{mbr * 2}k"]
+        # [V4.3] AV1 in MP4/ISOBMFF (av01 tag) plays in Chrome, Firefox, Edge,
+        # and Safari 17+.  .webm blocks all Apple devices/browsers entirely.
+        return args, ".mp4", "video/mp4", "libsvtav1", ""
+
+    if has_encoder("libaom-av1"):
+        args = [
+            "-c:v", "libaom-av1",
+            "-crf", str(crf),
+            "-b:v", "0",
+            "-cpu-used", "6",
+            "-row-mt", "1",
+            "-g", str(gop),
+            "-pix_fmt", av1_pix,
+            "-c:a", "libopus",
+            "-b:a", profile["audio_opus"],
+            # [V4.3] MP4 container for universal browser support (incl. Safari 17+).
+            "-movflags", "+faststart",
+        ]
+        if strict_vbv and mbr and mbr > 0:
+            minrate = max(100, int(mbr * 0.5))
+            args += ["-maxrate", f"{mbr}k", "-minrate", f"{minrate}k", "-bufsize", f"{mbr}k"]
+        elif mbr and mbr > 0:
+            args += ["-maxrate", f"{mbr}k", "-bufsize", f"{mbr * 2}k"]
+        # [V4.3] .mp4 instead of .webm — AV1 in ISO-BMFF is universally supported.
+        return args, ".mp4", "video/mp4", "libaom-av1", ""
+
+    fallback_profile = profile
+    args, ext, mime, actual, _ = codec_args(
+        "AVC (H.264)",
+        crf,
+        "medium" if preset not in ["veryfast", "fast", "medium", "slow"] else preset,
+        fallback_profile,
+        src_meta,
+        content_tune,
+        maxrate_kbps,
+        grain_removal=grain_removal,
+        strict_vbv=strict_vbv,
+        ten_bit=ten_bit,
+    )
+    return args, ext, mime, actual, "AV1 encoder unavailable. Fell back to H.264."
+
+# ============================================================
+# Estimator
+# ============================================================
+def estimate_output(src_meta: Dict[str, Any], codec: str, crf: int, enhancements: Dict[str, Any]) -> Dict[str, Any]:
+    duration = src_meta.get("duration", 0)
+    height = src_meta.get("height", 720)
+    src_bitrate = src_meta.get("bitrate_kbps", 0) or 2000
+    eff = {
+        "AV1": 0.45,
+        "HEVC (H.265)": 0.60,
+        "AVC (H.264)": 0.85,
+    }.get(codec, 0.85)
+    crf_factor = 2 ** ((28 - crf) / 6.0) if crf > 0 else 1.0
+    enh_factor = 1.0
+    if enhancements.get("sharpen"):
+        enh_factor *= 1.10
+    if enhancements.get("color"):
+        enh_factor *= 1.05
+    if enhancements.get("grain_removal"):
+        enh_factor *= 0.92
+    if enhancements.get("deband"):
+        enh_factor *= 1.02
+    if enhancements.get("interp") and src_meta.get("fps", 0) < 50:
+        enh_factor *= 1.7
+    if enhancements.get("scale_to", "Source") != "Source":
+        target_h = int(enhancements["scale_to"].replace("p", ""))
+        enh_factor *= max(0.4, target_h / max(height, 1))
+    est_bitrate = max(150, src_bitrate * eff * crf_factor * enh_factor)
+    est_size_mb = (est_bitrate * 1000 * duration) / 8 / 1048576 if duration else 0
+    speed_mult = {
+        "AV1": 4.5,
+        "HEVC (H.265)": 2.2,
+        "AVC (H.264)": 1.0,
+    }.get(codec, 1.0)
+    if enhancements.get("interp") and src_meta.get("fps", 0) < 50:
+        speed_mult *= 2.5
+    if enhancements.get("scale_to", "Source") in ["1080p", "2160p"]:
+        speed_mult *= 1.6
+    if enhancements.get("grain_removal"):
+        speed_mult *= 1.3
+    est_time_sec = duration * speed_mult * 0.5
+    return {
+        "est_bitrate_kbps": int(est_bitrate),
+        "est_size_mb": round(est_size_mb, 2),
+        "est_time_sec": int(est_time_sec),
+        "expected_savings_pct": round(
+            max(0, (1 - est_size_mb / max(src_meta.get("size_mb", 0.001), 0.001)) * 100),
+            1,
+        ),
+    }
+
+# ============================================================
+# Target size bitrate
+# ============================================================
+def bitrate_from_target_size(
+    duration_sec: float,
+    target_mb: float,
+    audio_kbps: int = 128,
+    overhead_pct: float = 6.0,
+) -> int:
+    """
+    overhead_pct default raised from 2% to 6%: two-pass x264/x265 typically
+    lands within ~1-3% of the requested video bitrate, but container
+    muxing (moov atom, index) plus that per-pass variance can still push a
+    "just barely under the cap" encode over a hard limit.
+    """
+    if duration_sec <= 0 or target_mb <= 0:
+        return 0
+    total_kbits = target_mb * 8192.0
+    total_kbits *= 1 - overhead_pct / 100.0
+    audio_kbits = audio_kbps * duration_sec
+    video_kbits = total_kbits - audio_kbits
+    if video_kbits <= 0:
+        return 0
+    return max(100, int(video_kbits / duration_sec))
+
+# ============================================================
+# FFmpeg runners
+# ============================================================
+_FFMPEG_TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def _run_encode_pass(
+    cmd: List[str],
+    duration: float,
+    log: Path,
+    cb=None,
+    phase: Tuple[float, float] = (0.0, 1.0),
+    label: str = "Encoding",
+    timeout: int = 3600,
+) -> Tuple[int, List[str]]:
+    """
+    Runs one ffmpeg pass, streaming progress to `cb(fraction, text)`.
+
+    [V5-1] The timeout is enforced by a watchdog timer. The old implementation only
+    checked the clock when a stderr line arrived, so a hung ffmpeg that printed nothing
+    would block the Streamlit worker forever. stdin is also detached so ffmpeg can never
+    wait for keyboard input.
+    """
+    lo, hi = phase
+    log.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        )
+    except Exception as e:
+        with log.open("a", encoding="utf-8") as f:
+            f.write(f"\n[launch error] {e}\n")
+        return -1, [f"Failed to launch ffmpeg: {e}"]
+
+    timed_out = threading.Event()
+    _register_proc(proc)
+
+    def _kill() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    watchdog = threading.Timer(timeout, _kill)
+    watchdog.daemon = True
+    watchdog.start()
+
+    tail: "deque[str]" = deque(maxlen=300)   # only the last lines are ever shown on failure
+    last_pct, last_cb = lo, 0.0
+    rc = -1
+    try:
+        assert proc.stderr is not None
+        with log.open("a", encoding="utf-8") as f:   # opened once per pass, not per line
+            f.write("\n\n$ " + " ".join(map(str, cmd)) + "\n")
+            try:
+                for line in proc.stderr:
+                    f.write(line)
+                    tail.append(line.rstrip())
+                    m = _FFMPEG_TIME_RE.search(line)
+                    if m and cb and duration > 0:
+                        sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                        pct = max(last_pct, lo + (hi - lo) * min(max(sec / duration, 0.0), 1.0))
+                        last_pct = pct
+                        now = time.time()
+                        if now - last_cb >= 0.25:        # throttle UI updates to ~4/s
+                            last_cb = now
+                            try:
+                                cb(pct, f"{label}… {pct * 100:.0f}%")
+                            except Exception:
+                                pass
+            except Exception as e:
+                f.write(f"\n[stream read error] {e}\n")
+            rc = proc.wait()
+            if timed_out.is_set():
+                rc = -9
+                f.write(f"\n[timeout after {timeout}s] killed\n")
+            f.write(f"\n[exit] {rc}\n")
+    finally:
+        watchdog.cancel()
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    _raise_if_cancelled()
+    return rc, list(tail)
+
+
+def run_ffmpeg(cmd: List[str], log: Path, timeout: int = 900) -> str:
+    try:
+        p = _run_capture(cmd, timeout=timeout)
+        with log.open("a", encoding="utf-8") as f:
+            f.write("\n$ " + " ".join(map(str, cmd)) + "\n" + (p.stdout or ""))
+        return p.stdout or ""
+    except subprocess.TimeoutExpired:
+        with log.open("a", encoding="utf-8") as f:
+            f.write(f"\n[timeout after {timeout}s]\n")
+        return "[timeout]"
+    except Exception as e:
+        with log.open("a", encoding="utf-8") as f:
+            f.write(f"\n[error] {e}\n")
+        return str(e)
+
+
+# ============================================================
+# Encoding
+# ============================================================
+def encode_video(
+    src: Path,
+    logo: Optional[Path],
+    opts: Dict[str, Any],
+    src_meta: Dict[str, Any],
+    sid: str,
+    cb=None,
+    trim_seconds: Optional[float] = None,
+) -> Tuple[Optional[Path], Path, Dict[str, Any]]:
+    """
+    Standard single-pass CRF encode.
+    trim_seconds: if set, output is capped to this many seconds (used by the
+    CRF Sweep tab so users can preview settings on a short clip instead of
+    paying full encode cost per CRF step).
+    """
+    log = LOG_DIR / f"{sid}.log"
+    info = ffinfo()
+    if not info["ffmpeg"]:
+        return None, log, {"error": "FFmpeg missing. Ensure packages.txt contains `ffmpeg` and redeploy."}
+    profile = PROFILES[opts["profile"]]
+    codec = opts["codec"]
+    crf = int(opts["crf"])
+    preset = str(opts["preset"])
+    maxrate_kbps = None
+    if opts.get("cap_peak_bitrate") or opts.get("strict_vbv"):
+        est = estimate_output(src_meta, codec, crf, opts)
+        mult = 1.5 if opts.get("strict_vbv") else 2.2
+        maxrate_kbps = max(300, int(est["est_bitrate_kbps"] * mult))
+    args, ext, mime, actual_encoder, warning = codec_args(
+        codec, crf, preset, profile, src_meta,
+        opts.get("content_tune", "Auto"), maxrate_kbps,
+        grain_removal=opts.get("grain_removal", False),
+        strict_vbv=opts.get("strict_vbv", False),
+        ten_bit=not opts.get("eight_bit", False),
+    )
+    codec_label = actual_encoder.replace("lib", "").replace("-", "")
+    out = OUT_DIR / f"{clean(src.name)}_{codec_label}_crf{crf}_{sid[:8]}{ext}"
+    vf = build_filter_chain(opts, src_meta)
+    cmd = [info["ffmpeg"], "-hide_banner", "-y", "-i", str(src)]
+    if logo and logo.exists() and opts.get("image_mode") == "Watermark / logo overlay":
+        cmd += ["-i", str(logo)]
+        pos = {
+            "Top right": "main_w-overlay_w-24:24",
+            "Top left": "24:24",
+            "Bottom right": "main_w-overlay_w-24:main_h-overlay_h-24",
+            "Bottom left": "24:main_h-overlay_h-24",
+        }[opts.get("logo_pos", "Top right")]
+        base = vf + "," if vf else ""
+        # [V5-10] keep the overlay stage at the encode bit depth instead of always dropping to 8-bit
+        wm_fmt = "yuv420p10le" if (codec in ("HEVC (H.265)", "AV1") and not opts.get("eight_bit")) else "yuv420p"
+        fc = (
+            f"[1:v]scale=iw*{opts.get('logo_scale', 14)}/100:-1[logo];"
+            f"[0:v]{base}format={wm_fmt}[base];"
+            f"[base][logo]overlay={pos}:format=auto[v]"
+        )
+        cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?", "-shortest"]
+    elif vf:
+        cmd += ["-vf", vf]
+    cmd += args
+    if trim_seconds and trim_seconds > 0:
+        cmd += ["-t", str(trim_seconds)]
+    cmd += [str(out)]
+    full_duration = max(src_meta.get("duration", 0.001), 0.001)
+    duration = min(trim_seconds, full_duration) if trim_seconds else full_duration
+    duration = max(duration, 0.001)
+    rc, lines = _run_encode_pass(cmd, duration, log, cb, phase=(0.0, 1.0), label="Encoding")
+    if cb:
+        cb(1.0, "Encoding complete")
+    if rc != 0 or not out.exists():
+        return None, log, {"error": "Encoding failed", "tail": "\n".join(lines[-120:])}
+    return out, log, {
+        "mime": mime,
+        "actual_encoder": actual_encoder,
+        "warning": warning,
+    }
+
+
+# x264-style preset names -> SVT-AV1 numeric presets (0 = slowest/best ... 13 = fastest)
+SVT_PRESET_FROM_NAME = {"veryfast": "10", "fast": "8", "medium": "6", "slow": "4"}
+TWO_PASS_MAX_ATTEMPTS = 3
+
+
+def encode_two_pass(
+    src: Path,
+    opts: Dict[str, Any],
+    src_meta: Dict[str, Any],
+    sid: str,
+    cb=None,
+) -> Tuple[Optional[Path], Path, Dict[str, Any]]:
+    """
+    Target-size encoder with CLOSED-LOOP verification.
+
+    The bitrate maths (`bitrate_from_target_size`) is unchanged, but the result is now
+    measured: if the finished file is over the target, the video bitrate is scaled down by the
+    overshoot ratio and pass 2 is re-run (reusing pass-1 statistics), up to
+    TWO_PASS_MAX_ATTEMPTS times. Previously a miss only produced a warning after the fact.
+
+    [V5-6] AV1: SVT-AV1 was handed x264 preset names ("medium") which it rejects, so AV1
+    target-size mode could never start. Names are now mapped to SVT-AV1's numeric presets.
+    If a build has no SVT-AV1 two-pass support, it falls back to single-pass VBR + verification.
+    """
+    log = LOG_DIR / f"{sid}.log"
+    info = ffinfo()
+    if not info["ffmpeg"]:
+        return None, log, {"error": "FFmpeg missing. Ensure packages.txt contains `ffmpeg` and redeploy."}
+    duration = src_meta.get("duration", 0)
+    if duration <= 0:
+        return None, log, {"error": "Could not determine source duration. Target-size mode needs known duration."}
+    codec = opts.get("codec", "AVC (H.264)")
+    preset = str(opts.get("preset", "medium"))
+    target_mb = float(opts.get("target_mb", 25))
+    audio_kbps = int(opts.get("audio_kbps", 128))
+    grain_removal = bool(opts.get("grain_removal", False))
+    strict_vbv = bool(opts.get("strict_vbv", False))
+    safety_margin_pct = float(opts.get("safety_margin_pct", 3.0))
+    pix10 = "yuv420p" if opts.get("eight_bit") else "yuv420p10le"
+    target_bytes = int(target_mb * 1048576)
+    v_kbps = bitrate_from_target_size(duration, target_mb, audio_kbps, safety_margin_pct)
+    if v_kbps <= 0:
+        return None, log, {
+            "error": "Target size is too small for this duration plus audio bitrate. Raise target size or lower audio bitrate."
+        }
+    warning = ""
+    if codec == "HEVC (H.265)" and has_encoder("libx265"):
+        venc, ext, acodec = "libx265", ".mp4", "aac"
+    elif codec == "AV1":
+        # SVT-AV1 preferred (10-20x faster than libaom at similar quality); libaom as fallback.
+        if has_encoder("libsvtav1"):
+            venc, ext, acodec = "libsvtav1", ".mp4", "libopus"
+        elif has_encoder("libaom-av1"):
+            venc, ext, acodec = "libaom-av1", ".mp4", "libopus"
+        else:
+            warning = "AV1 encoder unavailable (neither libsvtav1 nor libaom-av1 found). Fell back to H.264."
+            venc, ext, acodec = ("libx264" if has_encoder("libx264") else "h264"), ".mp4", "aac"
+    else:
+        if codec != "AVC (H.264)":
+            warning = f"{codec} target-size encoder unavailable. Fell back to H.264."
+        venc, ext, acodec = ("libx264" if has_encoder("libx264") else "h264"), ".mp4", "aac"
+    mime = "video/mp4"
+    out = OUT_DIR / f"{clean(src.name)}_target{int(target_mb)}mb_{venc}_{sid[:8]}{ext}"
+    passlog = str(LOG_DIR / f"{sid}_2pass")
+    vf = build_filter_chain(opts, src_meta)
+    base = [info["ffmpeg"], "-hide_banner", "-y", "-i", str(src)]
+    if vf:
+        base += ["-vf", vf]
+    svt_preset = preset if preset.isdigit() else SVT_PRESET_FROM_NAME.get(preset, "6")
+
+    def build_v_args(vk: int) -> List[str]:
+        minrate = max(100, int(vk * 0.5))
+        va = ["-c:v", venc, "-b:v", f"{vk}k", "-passlogfile", passlog]
+
+        def rate_caps() -> List[str]:
+            if strict_vbv:
+                return ["-maxrate", f"{vk}k", "-minrate", f"{minrate}k", "-bufsize", f"{vk}k"]
+            return ["-maxrate", f"{int(vk * 1.3)}k", "-bufsize", f"{vk * 2}k"]
+
+        if venc in ("libx264", "libx265"):
+            va += ["-preset", preset]
+            if venc == "libx265":
+                va += ["-pix_fmt", pix10]
+                xp = [
+                    "aq-mode=3", "aq-strength=1.1", "psy-rd=1.0", "psy-rdoq=1.0",
+                    "ref=6", "bframes=8", "b-adapt=2", "b-pyramid=1",
+                    "rc-lookahead=40", "scenecut=40",
+                ]
+                if strict_vbv:
+                    xp += ["hrd=1", f"vbv-maxrate={vk}", f"vbv-bufsize={vk}"]
+                else:
+                    xp += [f"vbv-maxrate={int(vk * 1.3)}", f"vbv-bufsize={vk * 2}"]
+                va += ["-x265-params", ":".join(xp)]
+            else:
+                va += ["-pix_fmt", "yuv420p"]
+                xp = [
+                    "aq-mode=3", "aq-strength=1.1", "psy-rd=1.0,0.2",
+                    "ref=6", "bframes=8", "b-adapt=2",
+                    "rc-lookahead=40", "scenecut=40",
+                ]
+                if strict_vbv:
+                    xp.append("nal-hrd=cbr")
+                va += rate_caps() + ["-x264-params", ":".join(xp)]
+        elif venc == "libsvtav1":
+            sp = ["tune=1"]
+            if grain_removal:
+                sp += ["film-grain=8", "film-grain-denoise=1"]
+            va += ["-preset", svt_preset, "-pix_fmt", pix10, "-svtav1-params", ":".join(sp)] + rate_caps()
+        elif venc == "libaom-av1":
+            va += ["-cpu-used", "6", "-row-mt", "1", "-pix_fmt", pix10] + rate_caps()
+        return va
+
+    def cleanup_passlogs() -> None:
+        for pf in LOG_DIR.glob(f"{sid}_2pass*"):
+            try:
+                pf.unlink()
+            except Exception:
+                pass
+
+    use_pass = True
+    rc1, lines1 = _run_encode_pass(
+        base + build_v_args(v_kbps) + ["-an", "-pass", "1", "-f", "null", os.devnull],
+        duration, log, cb, phase=(0.0, 0.45), label="Pass 1/2",
+    )
+    if rc1 != 0:
+        if venc == "libsvtav1":
+            use_pass = False
+            warning = (warning + " " if warning else "") + (
+                "This SVT-AV1 build has no two-pass support; used single-pass VBR with size verification instead."
+            )
+        else:
+            cleanup_passlogs()
+            return None, log, {"error": "Two-pass encode failed on pass 1.", "tail": "\n".join(lines1[-120:])}
+
+    attempts, actual_bytes, met = 0, 0, False
+    try:
+        while attempts < TWO_PASS_MAX_ATTEMPTS:
+            attempts += 1
+            cmd2 = base + build_v_args(v_kbps)
+            if use_pass:
+                cmd2 += ["-pass", "2"]
+            cmd2 += ["-c:a", acodec, "-b:a", f"{audio_kbps}k"]
+            if venc == "libx265":
+                cmd2 += ["-tag:v", "hvc1"]
+            cmd2 += ["-movflags", "+faststart", str(out)]
+            label = "Pass 2/2" if use_pass else "Encoding (VBR)"
+            if attempts > 1:
+                label += f" · correction {attempts - 1}"
+            rc2, lines2 = _run_encode_pass(
+                cmd2, duration, log, cb,
+                phase=(0.45, 1.0) if use_pass else (0.0, 1.0), label=label,
+            )
+            if rc2 != 0 or not out.exists():
+                return None, log, {"error": "Two-pass encode failed on pass 2.", "tail": "\n".join(lines2[-120:])}
+            actual_bytes = out.stat().st_size
+            if actual_bytes <= target_bytes:
+                met = True
+                break
+            # Over target: scale the video bitrate by the overshoot (small extra nudge), try again.
+            v_kbps = max(100, int(v_kbps * (target_bytes / actual_bytes) * 0.985))
+    finally:
+        cleanup_passlogs()
+    if cb:
+        cb(1.0, "Two-pass encode complete")
+    return out, log, {
+        "mime": mime,
+        "target_video_kbps": v_kbps,
+        "actual_encoder": venc,
+        "warning": warning,
+        "attempts": attempts,
+        "actual_mb": actual_bytes / 1048576,
+        "met_target": met,
+    }
+
+
+# ============================================================
+# Quality metrics
+# ============================================================
+def _first_number(d: Optional[Dict[str, Any]], *keys: str) -> Optional[float]:
+    """First numeric value among `keys`. Explicit None checks: 0.0 is a legitimate score,
+    so `a or b or c` chains would silently skip it."""
+    for k in keys:
+        v = (d or {}).get(k)
+        if v is not None:
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def quality_metrics(
+    ref: Path,
+    dist: Path,
+    sid: str,
+    quick: bool = True,
+    limit_sec: Optional[float] = None,
+    temporal_pooling: bool = False,   # kept for backward compatibility; harmonic mean is now always reported
+    ref_start: float = 0.0,
+    subsample: int = 1,
+) -> Dict[str, Any]:
+    """
+    PSNR / SSIM / VMAF of `dist` against `ref` in a single decode pass when libvmaf exists.
+
+    quick=True caps analysis to 60 s (limit_sec overrides the window length).
+
+    [V5-2] ref_start: seek into the REFERENCE before comparing. Sample-based callers
+    (VMAF-targeted CRF search, per-title ladder) encode a clip taken from the middle of the
+    source; without this the clip was compared against the first seconds of the source — i.e.
+    different footage — and every VMAF score was wrong.
+    [V5-3] libvmaf now runs on all CPU cores (n_threads; the default is 1) and can score every
+    n-th frame (subsample) for quick probes. The separate `pool=` option is gone: libvmaf's JSON
+    already contains mean AND harmonic_mean, so VMAF_harmonic comes for free.
+    """
+    res: Dict[str, Any] = {}
+    info = ffinfo()
+    if not info["ffmpeg"]:
+        return res
+    log = LOG_DIR / f"{sid}.log"
+    mm = media(ref)
+    w, h = mm.get("width", 0), mm.get("height", 0)
+    if not w or not h:
+        return res
+    if limit_sec is not None:
+        eff_limit: Optional[float] = limit_sec
+    elif quick:
+        eff_limit = 60.0
+    else:
+        eff_limit = None
+    limit = ["-t", str(eff_limit)] if eff_limit else []
+    ref_ss = ["-ss", f"{ref_start:.3f}"] if ref_start and ref_start > 0 else []
+    head = [info["ffmpeg"], "-hide_banner", "-nostats"] + ref_ss + ["-i", str(ref), "-i", str(dist)] + limit
+
+    if has_filter("libvmaf"):
+        js = LOG_DIR / f"{sid}_vmaf.json"
+        threads = max(1, os.cpu_count() or 1)
+        sub = f":n_subsample={int(subsample)}" if subsample and int(subsample) > 1 else ""
+        graph_v = (
+            f"[0:v]setpts=PTS-STARTPTS,scale={w}:{h}:flags=bicubic,format=yuv420p[ref];"
+            f"[1:v]setpts=PTS-STARTPTS,scale={w}:{h}:flags=bicubic,format=yuv420p[dist];"
+            f"[dist][ref]libvmaf=log_fmt=json:log_path={js}:n_threads={threads}{sub}:"
+            f"feature=name=psnr|name=float_ssim"
+        )
+        run_ffmpeg(head + ["-lavfi", graph_v, "-an", "-f", "null", "-"], log, 900)
+        try:
+            pooled = json.loads(js.read_text()).get("pooled_metrics", {})
+            vm = pooled.get("vmaf", {})
+            v = _first_number(vm, "mean", "harmonic_mean", "average")
+            if v is not None:
+                res["VMAF"] = v
+            hv = _first_number(vm, "harmonic_mean")
+            if hv is not None:
+                res["VMAF_harmonic"] = hv
+            p = _first_number(pooled.get("psnr_y") or pooled.get("psnr"), "mean", "harmonic_mean")
+            if p is not None:
+                res["PSNR"] = p
+            s = _first_number(pooled.get("float_ssim") or pooled.get("ssim"), "mean", "harmonic_mean")
+            if s is not None:
+                res["SSIM"] = s
+        except Exception:
+            pass
+        finally:
+            try:
+                js.unlink()
+            except Exception:
+                pass
+
+    # Fallback: libvmaf missing (or it didn't expose psnr/ssim) -> lightweight lavfi pass.
+    if "PSNR" not in res or "SSIM" not in res:
+        graph = (
+            f"[0:v]setpts=PTS-STARTPTS,scale={w}:{h}:flags=bicubic,format=yuv420p,split=2[refp][refs];"
+            f"[1:v]setpts=PTS-STARTPTS,scale={w}:{h}:flags=bicubic,format=yuv420p,split=2[distp][dists];"
+            f"[refp][distp]psnr;"
+            f"[refs][dists]ssim"
+        )
+        out = run_ffmpeg(head + ["-lavfi", graph, "-an", "-f", "null", "-"], log, 600)
+        if "PSNR" not in res:
+            m = re.search(r"average:([0-9.]+|inf)", out)
+            if m:
+                res["PSNR"] = 100.0 if m.group(1) == "inf" else float(m.group(1))
+        if "SSIM" not in res:
+            m = re.search(r"All:([0-9.]+)", out)
+            if m:
+                res["SSIM"] = float(m.group(1))
+
+    if "VMAF" not in res and res.get("SSIM"):
+        ssim = res["SSIM"]
+        dm = media(dist)
+        bpp = 0.0
+        if dm.get("width") and dm.get("height") and dm.get("bitrate_kbps"):
+            px = dm["width"] * dm["height"]
+            bpp = (dm["bitrate_kbps"] * 1000) / max(px, 1)
+        base = max(0.0, min(100.0, 163.6 * ssim - 64.0))
+        bpp_adj = max(-4.0, min(4.0, (bpp - 0.05) * 20.0)) if bpp else 0.0
+        res["VMAF_proxy"] = round(max(0.0, min(100.0, base + bpp_adj)), 2)
+    return res
+
+# ============================================================
+# Per-title ABR analysis
+# ============================================================
+def analyze_complexity(src: Path, duration: float, sid: str) -> float:
+    info = ffinfo()
+    log = LOG_DIR / f"{sid}.log"
+    if not info["ffmpeg"] or not has_filter("signalstats"):
+        return 0.5
+    sample_t = min(20.0, max(3.0, duration * 0.1)) if duration else 8.0
+    start = max(0.0, duration / 2 - sample_t / 2) if duration else 0.0
+    cmd = [
+        info["ffmpeg"],
+        "-hide_banner",
+        "-nostats",
+        "-ss", str(round(start, 2)),
+        "-i", str(src),
+        "-t", str(round(sample_t, 2)),
+        "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YDIF",
+        "-f", "null",
+        os.devnull,
+    ]
+    out = run_ffmpeg(cmd, log, 120)
+    vals = [float(m) for m in re.findall(r"lavfi\.signalstats\.YDIF=([0-9.]+)", out)]
+    if not vals:
+        return 0.5
+    avg_diff = sum(vals) / len(vals)
+    return round(max(0.0, min(1.0, avg_diff / 20.0)), 3)
+
+
+def find_crf_for_target_vmaf(
+    src: Path,
+    width: int,
+    height: int,
+    target_vmaf: float,
+    sample_sec: float,
+    sample_start: float,
+    codec: str = "AVC (H.264)",
+    preset: str = "veryfast",
+    crf_lo: int = 18,
+    crf_hi: int = 40,
+    max_probes: int = 5,
+) -> Dict[str, Any]:
+    """
+    Measured, VMAF-targeted rate point for one resolution rung (binary search on CRF).
+
+    [V5-2] Fixed: the sample window of the reference is now aligned with the encoded sample.
+    [V5-4] Now returns the HIGHEST CRF that still meets the target (smallest qualifying file)
+    instead of "whichever probe landed closest", which could pick a CRF below the target.
+    It also returns the probe's size so callers don't need to re-encode just to measure bitrate.
+    """
+    info = ffinfo()
+    lo, hi = crf_lo, crf_hi
+    best_pass: Optional[Dict[str, Any]] = None
+    closest: Optional[Dict[str, Any]] = None
+    enc = "libx265" if (codec == "HEVC (H.265)" and has_encoder("libx265")) else (
+        "libx264" if has_encoder("libx264") else "h264"
+    )
+    for _ in range(max_probes):
+        if lo > hi:
+            break
+        crf = (lo + hi) // 2
+        sid = uuid.uuid4().hex
+        log = LOG_DIR / f"{sid}.log"
+        probe_out = LOG_DIR / f"{sid}_probe.mp4"
+        cmd = [
+            info["ffmpeg"], "-hide_banner", "-y",
+            "-ss", str(round(sample_start, 2)),
+            "-i", str(src),
+            "-t", str(sample_sec),
+            "-vf", f"scale={width}:{height}:flags=lanczos",
+            "-c:v", enc, "-preset", preset, "-crf", str(crf),
+            "-pix_fmt", "yuv420p", "-an",
+            str(probe_out),
+        ]
+        run_ffmpeg(cmd, log, 300)
+        if not probe_out.exists():
+            break
+        size = probe_out.stat().st_size
+        qm = quality_metrics(src, probe_out, sid, quick=True, limit_sec=sample_sec,
+                             ref_start=sample_start, subsample=2)
+        vmaf = qm.get("VMAF", qm.get("VMAF_proxy"))
+        try:
+            probe_out.unlink()
+        except Exception:
+            pass
+        if vmaf is None:
+            break
+        cand = {"crf": crf, "vmaf": vmaf, "size_bytes": size}
+        if closest is None or abs(vmaf - target_vmaf) < abs(closest["vmaf"] - target_vmaf):
+            closest = cand
+        if vmaf >= target_vmaf:
+            if best_pass is None or crf > best_pass["crf"]:
+                best_pass = cand
+            lo = crf + 1
+        else:
+            hi = crf - 1
+    return best_pass or closest or {"crf": (crf_lo + crf_hi) // 2, "vmaf": None, "size_bytes": 0}
+
+
+def auto_crf_for_vmaf(
+    src: Path,
+    src_meta: Dict[str, Any],
+    codec: str,
+    preset: str,
+    target_vmaf: float,
+    opts: Dict[str, Any],
+    profile: Dict[str, Any],
+    sample_sec: float = 10.0,
+    max_probes: int = 5,
+    log_fn=None,
+) -> Dict[str, Any]:
+    """
+    [V5-5] NEW — quality-targeted encoding. Binary-searches the highest CRF whose short
+    mid-clip sample still reaches `target_vmaf`, using the REAL encoder, preset, tuning and
+    filter chain that the final encode will use (frame interpolation excluded: it changes the
+    frame count and would break frame-to-frame comparison).
+    """
+    info = ffinfo()
+    duration = float(src_meta.get("duration", 0) or 0)
+    sample = min(sample_sec, duration) if duration > 0 else sample_sec
+    start = max(0.0, duration / 2 - sample / 2) if duration > sample else 0.0
+    lo, hi = (20, 55) if codec == "AV1" else (16, 40)
+    probe_opts = dict(opts)
+    probe_opts["interp"] = False
+    vf = build_filter_chain(probe_opts, src_meta)
+    ten_bit = not opts.get("eight_bit", False)
+    history: List[Dict[str, Any]] = []
+    best: Optional[Dict[str, Any]] = None
+    for _ in range(max_probes):
+        if lo > hi:
+            break
+        crf = (lo + hi) // 2
+        sid = uuid.uuid4().hex
+        args, ext, _mime, _enc, _warn = codec_args(
+            codec, crf, preset, profile, src_meta,
+            opts.get("content_tune", "Auto"), None,
+            grain_removal=bool(opts.get("grain_removal", False)),
+            strict_vbv=False, ten_bit=ten_bit,
+        )
+        out = LOG_DIR / f"{sid}_auto{ext}"
+        cmd = [info["ffmpeg"], "-hide_banner", "-y", "-ss", f"{start:.2f}", "-i", str(src), "-t", f"{sample:.2f}"]
+        if vf:
+            cmd += ["-vf", vf]
+        cmd += args + ["-an", str(out)]
+        run_ffmpeg(cmd, LOG_DIR / f"{sid}.log", 600)
+        if not out.exists():
+            break
+        size_mb = out.stat().st_size / 1048576
+        qm = quality_metrics(src, out, sid, quick=True, limit_sec=sample, ref_start=start, subsample=2)
+        try:
+            out.unlink()
+        except Exception:
+            pass
+        vmaf = qm.get("VMAF", qm.get("VMAF_proxy"))
+        if vmaf is None:
+            break
+        rec = {"crf": crf, "vmaf": round(float(vmaf), 2), "sample_mb": round(size_mb, 3)}
+        history.append(rec)
+        if log_fn:
+            log_fn(f"Probe CRF {crf}: VMAF {rec['vmaf']:.2f} · sample {rec['sample_mb']:.2f} MB")
+        if vmaf >= target_vmaf:
+            if best is None or crf > best["crf"]:
+                best = rec
+            lo = crf + 1
+        else:
+            hi = crf - 1
+    if best:
+        return {"crf": best["crf"], "vmaf": best["vmaf"], "met_target": True, "history": history}
+    if history:   # target not reachable in range -> use the best-quality CRF we tried
+        lowest = min(history, key=lambda r: r["crf"])
+        return {"crf": lowest["crf"], "vmaf": lowest["vmaf"], "met_target": False, "history": history}
+    return {"crf": int(opts.get("crf", 26)), "vmaf": None, "met_target": False, "history": history}
+
+
+def per_title_ladder_measured(
+    src: Path,
+    src_meta: Dict[str, Any],
+    target_vmaf: float = 93.0,
+    sample_sec: float = 8.0,
+) -> List[Dict[str, Any]]:
+    """
+    Convex-hull-style ladder.
+    [V5-4] The bitrate of each rung now comes from the winning probe's size instead of a
+    redundant extra re-encode per rung (saves one encode per rung); sample length is clamped
+    to the clip duration so very short sources don't skew the bitrate maths.
+    """
+    duration = src_meta.get("duration", 0) or 0
+    if duration:
+        sample_sec = min(sample_sec, duration)
+    start = max(0.0, duration / 2 - sample_sec / 2) if duration else 0.0
+    rungs = [
+        {"w": 426, "h": 240},
+        {"w": 854, "h": 480},
+        {"w": 1280, "h": 720},
+    ]
+    if src_meta.get("height", 0) >= 1000 and src_meta.get("width", 0) >= 1700:
+        rungs.append({"w": 1920, "h": 1080})
+    ladder = []
+    for r in rungs:
+        found = find_crf_for_target_vmaf(src, r["w"], r["h"], target_vmaf, sample_sec, start)
+        crf = found["crf"]
+        size_bytes = found.get("size_bytes", 0) or 0
+        if size_bytes > 0:
+            bitrate_kbps = max(150, int(size_bytes * 8 / max(sample_sec, 0.1) / 1000))
+        else:   # no usable probe -> measure with one explicit encode (legacy path)
+            bitrate_kbps = 800
+            sid = uuid.uuid4().hex
+            probe_out = LOG_DIR / f"{sid}_final.mp4"
+            cmd = [
+                ffinfo()["ffmpeg"], "-hide_banner", "-y",
+                "-ss", str(round(start, 2)), "-i", str(src), "-t", str(sample_sec),
+                "-vf", f"scale={r['w']}:{r['h']}:flags=lanczos",
+                "-c:v", "libx264" if has_encoder("libx264") else "h264",
+                "-preset", "veryfast", "-crf", str(crf),
+                "-pix_fmt", "yuv420p", "-an", str(probe_out),
+            ]
+            run_ffmpeg(cmd, LOG_DIR / f"{sid}.log", 300)
+            if probe_out.exists():
+                bitrate_kbps = max(150, int(probe_out.stat().st_size * 8 / max(sample_sec, 0.1) / 1000))
+                try:
+                    probe_out.unlink()
+                except Exception:
+                    pass
+        ladder.append({
+            "Resolution": f"{r['w']}x{r['h']}",
+            "w": r["w"],
+            "h": r["h"],
+            "bitrate_kbps": bitrate_kbps,
+            "crf_used": crf,
+            "measured_vmaf": found.get("vmaf"),
+        })
+    return ladder
+
+
+def per_title_ladder(src_meta: Dict[str, Any], complexity: float) -> List[Dict[str, Any]]:
+    base_rungs = [
+        {"h": 240, "w": 426, "base_kbps": 350},
+        {"h": 480, "w": 854, "base_kbps": 800},
+        {"h": 720, "w": 1280, "base_kbps": 2000},
+    ]
+    if src_meta.get("height", 0) >= 1000 and src_meta.get("width", 0) >= 1700:
+        base_rungs.append({"h": 1080, "w": 1920, "base_kbps": 3800})
+    mult = 0.7 + complexity * 0.8
+    ladder = []
+    for r in base_rungs:
+        ladder.append({
+            "Resolution": f"{r['w']}x{r['h']}",
+            "w": r["w"],
+            "h": r["h"],
+            "bitrate_kbps": int(round(r["base_kbps"] * mult, -1)),
+        })
+    return ladder
+
+# ============================================================
+# HLS / DASH packaging
+# ============================================================
+DEFAULT_LADDER = [
+    {"w": 426, "h": 240, "bitrate_kbps": 400},
+    {"w": 854, "h": 480, "bitrate_kbps": 900},
+    {"w": 1280, "h": 720, "bitrate_kbps": 2200},
+]
+
+
+# (level, max frame size in macroblocks, max macroblocks/s, level_idc) — H.264 Annex A
+_AVC_LEVELS = [
+    ("3.0", 1620, 40500, 0x1E),
+    ("3.1", 3600, 108000, 0x1F),
+    ("3.2", 5120, 216000, 0x20),
+    ("4.0", 8192, 245760, 0x28),
+    ("4.2", 8704, 522240, 0x2A),
+    ("5.1", 36864, 983040, 0x33),
+    ("5.2", 36864, 2073600, 0x34),
+]
+
+
+def _avc_level(w: int, h: int, fps: float) -> Tuple[str, int]:
+    """Smallest H.264 level that can carry w x h @ fps."""
+    mbs = -(-w // 16) * -(-h // 16)
+    for name, max_fs, max_mbps, idc in _AVC_LEVELS:
+        if mbs <= max_fs and mbs * max(fps, 1.0) <= max_mbps:
+            return name, idc
+    return _AVC_LEVELS[-1][0], _AVC_LEVELS[-1][3]
+
+
+def _avc_codec_tag(w: int, h: int, fps: float) -> str:
+    """
+    [V5-7] CODECS attribute computed from the real resolution/frame rate (High profile).
+    The old version guessed from height only, and the encoder level was never pinned, so the
+    advertised tag could differ from what was actually in the stream.
+    """
+    return f"avc1.6400{_avc_level(w, h, fps)[1]:02X}"
+
+
+HLS_SEGMENT_SEC = 4
+
+
+def make_hls(
+    src: Path,
+    sid: str,
+    ladder: Optional[List[Dict[str, Any]]] = None,
+    audio_bitrate: int = 128,
+    source_fps: Optional[float] = None,
+    format: str = "hls",
+) -> Tuple[Path, Path, List[str]]:
+    """
+    HLS packaging.
+    [V5-7] Fixes: (1) keyframes are forced on exact 4 s boundaries with scene-cut keyframes off,
+    so every rung has identical segment boundaries (ABR switching needs this; before, segments
+    were cut wherever the encoder happened to place keyframes); (2) output is forced to 8-bit
+    yuv420p High profile with a pinned level, so 10-bit sources no longer produce High-10
+    streams that most players reject; (3) EXT-X-INDEPENDENT-SEGMENTS + AVERAGE-BANDWIDTH.
+    """
+    if format == "dash":
+        return make_dash(src, sid, ladder=ladder, audio_bitrate=audio_bitrate, source_fps=source_fps)
+    log = LOG_DIR / f"{sid}.log"
+    od = OUT_DIR / f"abr_{sid[:8]}"
+    od.mkdir(exist_ok=True)
+    rungs = ladder if ladder else DEFAULT_LADDER
+    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"]
+    errors: List[str] = []
+    fps_val = source_fps if source_fps and source_fps > 0 else 30.0
+    audio_br_k = int(audio_bitrate)
+    enc = "libx264" if has_encoder("libx264") else "h264"
+    for rung in rungs:
+        w, h, br_k = rung["w"], rung["h"], rung["bitrate_kbps"]
+        br = f"{br_k}k"
+        name = f"{h}p.m3u8"
+        level, _ = _avc_level(w, h, fps_val)
+        v_opts = ["-c:v", enc, "-preset", "veryfast", "-pix_fmt", "yuv420p"]
+        if enc == "libx264":
+            v_opts += ["-profile:v", "high", "-level:v", level]
+        cmd = [
+            ffinfo()["ffmpeg"], "-hide_banner", "-y", "-i", str(src),
+            "-vf", f"scale=w={w}:h={h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setdar=16/9",
+        ] + v_opts + [
+            "-b:v", br, "-maxrate", br, "-bufsize", f"{br_k * 2}k",
+            "-g", str(int(round(fps_val * HLS_SEGMENT_SEC))), "-sc_threshold", "0",
+            "-force_key_frames", f"expr:gte(t,n_forced*{HLS_SEGMENT_SEC})",
+            "-c:a", "aac", "-b:a", f"{audio_br_k}k",
+            "-f", "hls", "-hls_time", str(HLS_SEGMENT_SEC), "-hls_playlist_type", "vod",
+            "-hls_flags", "independent_segments",
+            "-hls_segment_filename", str(od / f"{h}p_%03d.ts"),
+            str(od / name),
+        ]
+        try:
+            p = _run_capture(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", timeout=1800,
+            )
+            with log.open("a", encoding="utf-8") as f:
+                f.write("\n$ " + " ".join(map(str, cmd)) + "\n" + (p.stdout or ""))
+            if p.returncode == 0 and (od / name).exists():
+                avg_bps = int((br_k + audio_br_k) * 1000)
+                lines += [
+                    f"#EXT-X-STREAM-INF:BANDWIDTH={int(avg_bps * 1.1)},AVERAGE-BANDWIDTH={avg_bps},"
+                    f'RESOLUTION={w}x{h},CODECS="{_avc_codec_tag(w, h, fps_val)},mp4a.40.2",'
+                    f"FRAME-RATE={fps_val:.3f}",
+                    name,
+                ]
+            else:
+                errors.append(f"{h}p failed")
+        except subprocess.TimeoutExpired:
+            errors.append(f"{h}p failed: timeout")
+        except Exception as e:
+            errors.append(f"{h}p failed: {e}")
+    master = od / "master.m3u8"
+    master.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return master, log, errors
+
+
+def make_dash(
+    src: Path,
+    sid: str,
+    ladder: Optional[List[Dict[str, Any]]] = None,
+    audio_bitrate: int = 128,
+    source_fps: Optional[float] = None,
+) -> Tuple[Path, Path, List[str]]:
+    """
+    Real MPEG-DASH packaging using ffmpeg's native `dash` muxer.
+    [V5-7] 8-bit High-profile output with pinned level and aligned keyframes; the audio
+    adaptation set is only declared when the source actually has audio. `setdar=16/9` on every rung: ffmpeg's dash muxer compares each rung's exact display aspect
+    ratio (width x SAR : height) and aborts with "Conflicting stream aspect ratios values in
+    Adaptation Set" if rounding makes them differ (426x240 is 1.775, 1280x720 is 1.7778). Every
+    rung of this app's ladders is 16:9 by design, so pinning the DAR makes them identical.
+    """
+    log = LOG_DIR / f"{sid}.log"
+    od = OUT_DIR / f"dash_{sid[:8]}"
+    od.mkdir(exist_ok=True)
+    errors: List[str] = []
+    manifest = od / "manifest.mpd"
+    info = ffinfo()
+    if not info["ffmpeg"]:
+        return manifest, log, ["FFmpeg missing."]
+    if not has_muxer("dash"):
+        errors.append("This ffmpeg build has no `dash` muxer — DASH packaging unavailable. Use HLS instead.")
+        return manifest, log, errors
+    rungs = ladder if ladder else DEFAULT_LADDER
+    n = len(rungs)
+    if n == 0:
+        errors.append("No ladder rungs to package.")
+        return manifest, log, errors
+    fps_val = source_fps if source_fps and source_fps > 0 else 30.0
+    audio_br_k = int(audio_bitrate)
+    has_audio = bool(media(src).get("has_audio"))
+    enc = "libx264" if has_encoder("libx264") else "h264"
+    split_labels = "".join(f"[vin{i}]" for i in range(n))
+    filter_parts = [f"[0:v]split={n}{split_labels}"]
+    for i, r in enumerate(rungs):
+        w, h = r["w"], r["h"]
+        filter_parts.append(
+            f"[vin{i}]scale=w={w}:h={h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setdar=16/9[v{i}]"
+        )
+    cmd = [info["ffmpeg"], "-hide_banner", "-y", "-i", str(src), "-filter_complex", ";".join(filter_parts)]
+    for i in range(n):
+        cmd += ["-map", f"[v{i}]"]
+    if has_audio:
+        cmd += ["-map", "0:a:0"]
+    gop = int(round(fps_val * HLS_SEGMENT_SEC))
+    for i, r in enumerate(rungs):
+        br_k = r["bitrate_kbps"]
+        cmd += [
+            f"-c:v:{i}", enc,
+            f"-b:v:{i}", f"{br_k}k",
+            f"-maxrate:v:{i}", f"{br_k}k",
+            f"-bufsize:v:{i}", f"{br_k * 2}k",
+            f"-preset:v:{i}", "veryfast",
+            f"-g:v:{i}", str(gop),
+            f"-sc_threshold:v:{i}", "0",
+        ]
+        if enc == "libx264":
+            cmd += [f"-profile:v:{i}", "high", f"-level:v:{i}", _avc_level(r["w"], r["h"], fps_val)[0]]
+    cmd += ["-pix_fmt", "yuv420p", "-force_key_frames", f"expr:gte(t,n_forced*{HLS_SEGMENT_SEC})"]
+    if has_audio:
+        cmd += ["-c:a", "aac", "-b:a", f"{audio_br_k}k", "-ar", "48000"]
+    cmd += [
+        "-f", "dash",
+        "-seg_duration", str(HLS_SEGMENT_SEC),
+        "-use_template", "1",
+        "-use_timeline", "1",
+        "-adaptation_sets", "id=0,streams=v id=1,streams=a" if has_audio else "id=0,streams=v",
+        "-init_seg_name", "init-stream$RepresentationID$.m4s",
+        "-media_seg_name", "chunk-stream$RepresentationID$-$Number%05d$.m4s",
+        str(manifest),
+    ]
+    try:
+        p = _run_capture(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", timeout=3600,
+        )
+        with log.open("a", encoding="utf-8") as f:
+            f.write("\n$ " + " ".join(map(str, cmd)) + "\n" + (p.stdout or ""))
+        if p.returncode != 0 or not manifest.exists():
+            errors.append("DASH packaging failed.")
+            tail = "\n".join((p.stdout or "").splitlines()[-40:])
+            if tail:
+                errors.append(tail)
+    except subprocess.TimeoutExpired:
+        errors.append("DASH packaging failed: timeout")
+    except Exception as e:
+        errors.append(f"DASH packaging failed: {e}")
+    return manifest, log, errors
+
+
+# ============================================================
+# CSV logging
+# ============================================================
+CSV_FIELDS = [
+    "timestamp", "source", "output", "mode", "profile", "codec",
+    "actual_encoder", "crf", "preset", "target_mb", "source_mb",
+    "output_mb", "saved_pct", "grain_removal", "deband", "strict_vbv",
+    "PSNR", "SSIM", "VMAF", "VMAF_proxy", "log",
+]
+
+
+def csvrow(row: Dict[str, Any]):
+    p = LOG_DIR / "sessions.csv"
+    new = not p.exists()
+    full = {k: row.get(k, "") for k in CSV_FIELDS}
+    with p.open("a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow(full)
+
+# ============================================================
+# File-based QC (V4.2)
+# ============================================================
+QC_SPECS: Dict[str, Dict[str, Any]] = {
+    "🌐 Web / VOD Generic": {
+        "video_codecs": ["h264", "hevc", "vp9", "av1"],
+        "min_width": 640, "min_height": 360,
+        "fps_range": (15.0, 60.0),
+        "audio_codecs": ["aac", "opus", "ac3", "eac3", "mp3"],
+        "sample_rates": [44100, 48000],
+        "channels": [1, 2, 6, 8],
+        "loudness_target_lufs": -16.0,
+        "loudness_tolerance_lu": 2.0,
+        "true_peak_max_dbfs": -1.0,
+        "required_tags": [],
+    },
+    "📡 Broadcast HD (EBU R128)": {
+        "video_codecs": ["h264", "hevc", "mpeg2video"],
+        "min_width": 1280, "min_height": 720,
+        "fps_range": (23.0, 60.0),
+        "audio_codecs": ["aac", "ac3", "eac3", "pcm_s16le", "pcm_s24le"],
+        "sample_rates": [48000],
+        "channels": [2, 6],
+        "loudness_target_lufs": -23.0,
+        "loudness_tolerance_lu": 1.0,
+        "true_peak_max_dbfs": -1.0,
+        "required_tags": ["title"],
+    },
+    "📺 Broadcast (ATSC A/85)": {
+        "video_codecs": ["h264", "mpeg2video"],
+        "min_width": 1280, "min_height": 720,
+        "fps_range": (23.0, 60.0),
+        "audio_codecs": ["ac3", "eac3", "aac"],
+        "sample_rates": [48000],
+        "channels": [2, 6],
+        "loudness_target_lufs": -24.0,
+        "loudness_tolerance_lu": 2.0,
+        "true_peak_max_dbfs": -2.0,
+        "required_tags": [],
+    },
+    "🎬 Archive / Mezzanine (loose)": {
+        "video_codecs": ["h264", "hevc", "av1", "vp9", "prores", "mpeg2video", "dnxhd"],
+        "min_width": 320, "min_height": 240,
+        "fps_range": (1.0, 120.0),
+        "audio_codecs": ["aac", "ac3", "eac3", "opus", "pcm_s16le", "pcm_s24le", "mp3", "flac"],
+        "sample_rates": [44100, 48000, 96000],
+        "channels": [1, 2, 6, 8],
+        "loudness_target_lufs": None,
+        "loudness_tolerance_lu": 99.0,
+        "true_peak_max_dbfs": 0.0,
+        "required_tags": [],
+    },
+}
+
+
+def _qc_check(category: str, check: str, status: str, detail: str) -> Dict[str, str]:
+    return {"category": category, "check": check, "status": status, "detail": detail}
+
+
+def qc_container_checks(meta: Dict[str, Any], probe_data: Dict[str, Any]) -> List[Dict[str, str]]:
+    checks: List[Dict[str, str]] = []
+    fmt = probe_data.get("format", {}) if probe_data else {}
+    if not probe_data or not fmt:
+        checks.append(_qc_check("Container", "Parseability", "fail", "ffprobe could not parse this file."))
+        return checks
+    checks.append(_qc_check("Container", "Parseability", "pass", "File parsed cleanly by ffprobe."))
+    streams = probe_data.get("streams", [])
+    n_video = sum(1 for s in streams if s.get("codec_type") == "video")
+    n_audio = sum(1 for s in streams if s.get("codec_type") == "audio")
+    n_subs = sum(1 for s in streams if s.get("codec_type") == "subtitle")
+    if n_video == 0:
+        checks.append(_qc_check("Container", "Video track presence", "fail", "No video stream detected."))
+    else:
+        checks.append(_qc_check("Container", "Video track presence", "pass", f"{n_video} video stream(s) present."))
+    if n_audio == 0:
+        checks.append(_qc_check("Container", "Audio track presence", "warn", "No audio stream detected."))
+    else:
+        checks.append(_qc_check("Container", "Audio track presence", "pass", f"{n_audio} audio stream(s) present."))
+    checks.append(_qc_check("Container", "Subtitle track count", "pass", f"{n_subs} subtitle stream(s) embedded."))
+    fmt_dur = float(fmt.get("duration", 0) or 0)
+    vstream = next((s for s in streams if s.get("codec_type") == "video"), {})
+    try:
+        vstream_dur = float(vstream.get("duration")) if vstream.get("duration") else fmt_dur
+    except (TypeError, ValueError):
+        vstream_dur = fmt_dur
+    if fmt_dur > 0 and vstream_dur > 0:
+        drift = abs(fmt_dur - vstream_dur)
+        if drift > 0.5:
+            checks.append(_qc_check("Container", "Duration consistency", "warn", f"Drift {drift:.2f}s."))
+        else:
+            checks.append(_qc_check("Container", "Duration consistency", "pass", f"Consistent ({fmt_dur:.2f}s)."))
+    else:
+        checks.append(_qc_check("Container", "Duration consistency", "warn", "Could not determine reliable duration."))
+    return checks
+
+
+def qc_video_spec_checks(meta: Dict[str, Any], spec: Dict[str, Any]) -> List[Dict[str, str]]:
+    checks: List[Dict[str, str]] = []
+    vcodec = (meta.get("vcodec") or "").lower()
+    if spec["video_codecs"] and vcodec not in spec["video_codecs"]:
+        checks.append(_qc_check("Video", "Codec compliance", "fail", f"Codec '{vcodec}' not allowed."))
+    else:
+        checks.append(_qc_check("Video", "Codec compliance", "pass", f"Codec '{vcodec}' allowed."))
+    w, h = meta.get("width", 0), meta.get("height", 0)
+    if w < spec["min_width"] or h < spec["min_height"]:
+        checks.append(_qc_check("Video", "Resolution", "fail", f"{w}x{h} below minimum."))
+    else:
+        checks.append(_qc_check("Video", "Resolution", "pass", f"{w}x{h} meets minimum."))
+    fps = meta.get("fps", 0)
+    lo, hi = spec["fps_range"]
+    if not (lo <= fps <= hi):
+        checks.append(_qc_check("Video", "Frame rate", "warn", f"{fps:.2f} fps outside range."))
+    else:
+        checks.append(_qc_check("Video", "Frame rate", "pass", f"{fps:.2f} fps within range."))
+    if w and h:
+        ar = w / h
+        common = [16 / 9, 4 / 3, 9 / 16, 1.0, 21 / 9]
+        if not any(abs(ar - c) < 0.03 for c in common):
+            checks.append(_qc_check("Video", "Aspect ratio", "warn", f"AR {ar:.3f} non-standard."))
+        else:
+            checks.append(_qc_check("Video", "Aspect ratio", "pass", f"AR {ar:.3f} standard."))
+    return checks
+
+
+def qc_audio_spec_checks(meta: Dict[str, Any], spec: Dict[str, Any]) -> List[Dict[str, str]]:
+    checks: List[Dict[str, str]] = []
+    if not meta.get("has_audio"):
+        return checks
+    acodec = (meta.get("acodec") or "").lower()
+    if spec["audio_codecs"] and acodec not in spec["audio_codecs"]:
+        checks.append(_qc_check("Audio", "Codec compliance", "fail", f"Codec '{acodec}' not allowed."))
+    else:
+        checks.append(_qc_check("Audio", "Codec compliance", "pass", f"Codec '{acodec}' allowed."))
+    sr = meta.get("sample_rate", 0)
+    if spec["sample_rates"] and sr not in spec["sample_rates"]:
+        checks.append(_qc_check("Audio", "Sample rate", "warn", f"{sr} Hz not expected."))
+    else:
+        checks.append(_qc_check("Audio", "Sample rate", "pass", f"{sr} Hz OK."))
+    ch = meta.get("channels", 0)
+    if spec["channels"] and ch not in spec["channels"]:
+        checks.append(_qc_check("Audio", "Channel configuration", "warn", f"{ch} ch not expected."))
+    else:
+        checks.append(_qc_check("Audio", "Channel configuration", "pass", f"{ch} ch OK."))
+    return checks
+
+
+def qc_metadata_checks(probe_data: Dict[str, Any], spec: Dict[str, Any]) -> List[Dict[str, str]]:
+    checks: List[Dict[str, str]] = []
+    fmt = probe_data.get("format", {}) if probe_data else {}
+    tags = {str(k).lower(): v for k, v in (fmt.get("tags") or {}).items()}
+    for req in spec.get("required_tags", []):
+        val = tags.get(req.lower())
+        if not val or not str(val).strip():
+            checks.append(_qc_check("Metadata", f"Tag '{req}'", "warn", f"Required tag '{req}' missing."))
+        else:
+            checks.append(_qc_check("Metadata", f"Tag '{req}'", "pass", f"'{req}' = {val}"))
+    return checks
+
+
+def qc_run_filters(
+    path: Path,
+    meta: Dict[str, Any],
+    spec: Dict[str, Any],
+    sid: str,
+    sample_seconds: Optional[float] = None,
+) -> List[Dict[str, str]]:
+    """
+    Single decode pass running blackdetect + freezedetect + silencedetect +
+    astats + ebur128 + aphasemeter.
+    """
+    checks: List[Dict[str, str]] = []
+    info = ffinfo()
+    if not info["ffmpeg"]:
+        checks.append(_qc_check("System", "FFmpeg availability", "fail", "FFmpeg not available."))
+        return checks
+    log = LOG_DIR / f"{sid}_qc.log"
+    duration = meta.get("duration", 0) or 0
+    has_audio = bool(meta.get("has_audio"))
+    cmd = [info["ffmpeg"], "-hide_banner", "-nostats", "-y", "-i", str(path)]
+    if sample_seconds and sample_seconds > 0:
+        cmd += ["-t", str(sample_seconds)]
+    cmd += ["-vf", "blackdetect=d=0.5:pic_th=0.98,freezedetect=n=-60dB:d=2"]
+    if has_audio:
+        af = (
+            "silencedetect=noise=-30dB:d=0.5,"
+            "astats=metadata=0:reset=0,"
+            "ebur128=peak=true,"
+            "aphasemeter=video=0,"
+            "ametadata=print:key=lavfi.aphasemeter.phase"
+        )
+        cmd += ["-af", af]
+    else:
+        cmd += ["-an"]
+    cmd += ["-f", "null", os.devnull]
+    out = run_ffmpeg(cmd, log, timeout=1800)
+
+    black_hits = re.findall(
+        r"black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)\s+black_duration:\s*([\d.]+)", out,
+    )
+    if black_hits:
+        total_black = sum(float(d) for _, _, d in black_hits)
+        worst = max(black_hits, key=lambda x: float(x[2]))
+        status = "fail" if total_black > max(2.0, duration * 0.02) else "warn"
+        checks.append(_qc_check("Video", "Black frames", status,
+            f"{len(black_hits)} segment(s), {total_black:.2f}s total. Longest: {worst[2]}s."))
+    else:
+        checks.append(_qc_check("Video", "Black frames", "pass", "No unexpected black segments."))
+
+    freeze_starts = re.findall(r"freeze_start:\s*([\d.]+)", out)
+    freeze_durs = [float(d) for d in re.findall(r"freeze_duration:\s*([\d.]+)", out)]
+    if freeze_starts:
+        total_freeze = sum(freeze_durs)
+        status = "fail" if total_freeze > max(2.0, duration * 0.02) else "warn"
+        checks.append(_qc_check("Video", "Frozen frames", status,
+            f"{len(freeze_starts)} segment(s), {total_freeze:.2f}s total."))
+    else:
+        checks.append(_qc_check("Video", "Frozen frames", "pass", "No frozen/stuck frames."))
+
+    checks.append(_qc_check("Video", "Macroblocking / artifacts", "warn", "Unverified (requires dedicated model)."))
+    checks.append(_qc_check("Video", "Color banding", "warn", "Unverified (consider Perceptual Debanding toggle)."))
+
+    if has_audio:
+        sil_starts = re.findall(r"silence_start:\s*([\d.]+)", out)
+        sil_durs = [float(d) for d in re.findall(r"silence_duration:\s*([\d.]+)", out)]
+        if sil_starts:
+            total_sil = sum(sil_durs)
+            status = "fail" if total_sil > max(3.0, duration * 0.05) else "warn"
+            checks.append(_qc_check("Audio", "Silence", status, f"{len(sil_starts)} segment(s), {total_sil:.2f}s total."))
+        else:
+            checks.append(_qc_check("Audio", "Silence", "pass", "No unexpected silence."))
+
+        overall_block = out.split("Overall")[-1] if "Overall" in out else out
+        clip_matches = re.findall(r"Number of clipped samples:\s*(\d+)", overall_block)
+        peak_matches = re.findall(r"Peak level dB:\s*(-?inf|-?[\d.]+)", overall_block)
+        clipped = int(clip_matches[0]) if clip_matches else 0
+        peak_db = peak_matches[0] if peak_matches else None
+        if clipped > 0:
+            status = "fail" if clipped > 100 else "warn"
+            detail = f"{clipped} clipped sample(s)." + (f" Peak: {peak_db} dB." if peak_db else "")
+            checks.append(_qc_check("Audio", "Clipping/distortion", status, detail))
+        else:
+            detail = "No clipped samples." + (f" Peak: {peak_db} dB." if peak_db else "")
+            checks.append(_qc_check("Audio", "Clipping/distortion", "pass", detail))
+
+        phase_vals = [float(v) for v in re.findall(r"lavfi\.aphasemeter\.phase=([\-0-9.]+)", out)]
+        if phase_vals:
+            avg_phase = sum(phase_vals) / len(phase_vals)
+            min_phase = min(phase_vals)
+            if avg_phase < -0.5 or min_phase < -0.9:
+                checks.append(_qc_check("Audio", "Phase correlation", "fail",
+                    f"Avg {avg_phase:.2f}, min {min_phase:.2f} — out-of-phase risk."))
+            elif avg_phase < 0.2:
+                checks.append(_qc_check("Audio", "Phase correlation", "warn",
+                    f"Avg {avg_phase:.2f} — borderline mono compatibility."))
+            else:
+                checks.append(_qc_check("Audio", "Phase correlation", "pass",
+                    f"Avg {avg_phase:.2f} — good mono compatibility."))
+        else:
+            checks.append(_qc_check("Audio", "Phase correlation", "warn", "Could not compute phase correlation."))
+
+        # [FIX-4] More forgiving regex for EBU R128 loudness (handles FFmpeg output variations)
+        i_match = re.search(r"Integrated loudness:\s*I:\s*(-?[\d.]+)\s*LUFS", out)
+        lra_match = re.search(r"Loudness range:\s*LRA:\s*([\d.]+)\s*LU", out)
+        peak_match = re.search(r"True peak:\s*Peak:\s*(-?[\d.]+)\s*dBFS", out)
+        integrated = float(i_match.group(1)) if i_match else None
+        lra = float(lra_match.group(1)) if lra_match else None
+        true_peak = float(peak_match.group(1)) if peak_match else None
+        target = spec.get("loudness_target_lufs")
+        tol = spec.get("loudness_tolerance_lu", 2.0)
+        tp_max = spec.get("true_peak_max_dbfs", -1.0)
+
+        if integrated is None:
+            checks.append(_qc_check("Audio", "Loudness (Integrated)", "warn", "Could not measure integrated loudness."))
+        elif target is None:
+            checks.append(_qc_check("Audio", "Loudness (Integrated)", "pass", f"Measured {integrated:.1f} LUFS (no target)."))
+        else:
+            drift = abs(integrated - target)
+            status = "pass" if drift <= tol else ("warn" if drift <= tol * 2 else "fail")
+            checks.append(_qc_check("Audio", "Loudness (Integrated)", status,
+                f"Measured {integrated:.1f} LUFS vs target {target:.1f} LUFS (drift {drift:.1f} LU)."))
+        if true_peak is not None:
+            status = "pass" if true_peak <= tp_max else "fail"
+            checks.append(_qc_check("Audio", "True peak", status, f"Measured {true_peak:.1f} dBFS vs max {tp_max:.1f} dBFS."))
+        if lra is not None:
+            checks.append(_qc_check("Audio", "Loudness range", "pass", f"LRA {lra:.1f} LU."))
+    return checks
+
+
+def run_qc(
+    path: Path,
+    meta: Dict[str, Any],
+    spec_name: str,
+    sid: str,
+    run_filters: bool = True,
+    sample_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    spec = QC_SPECS[spec_name]
+    probe_data = probe(path)
+    checks: List[Dict[str, str]] = []
+    checks += qc_container_checks(meta, probe_data)
+    checks += qc_video_spec_checks(meta, spec)
+    checks += qc_audio_spec_checks(meta, spec)
+    checks += qc_metadata_checks(probe_data, spec)
+    if run_filters:
+        checks += qc_run_filters(path, meta, spec, sid, sample_seconds)
+    n_fail = sum(1 for c in checks if c["status"] == "fail")
+    n_warn = sum(1 for c in checks if c["status"] == "warn")
+    n_pass = sum(1 for c in checks if c["status"] == "pass")
+    verdict = "FAIL" if n_fail else ("WARNING" if n_warn else "PASS")
+    return {
+        "file": path.name,
+        "spec": spec_name,
+        "checks": checks,
+        "verdict": verdict,
+        "n_fail": n_fail,
+        "n_warn": n_warn,
+        "n_pass": n_pass,
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+# ============================================================================
+# 2/5  TASKS — option validation, encode / batch / sweep / QC / ABR
+# ============================================================================
+
+Progress = Callable[[float, str], None]
+
+
+class TaskError(Exception):
+    """A task failed in a way the user should see (optionally with the tail of the FFmpeg log)."""
+
+    def __init__(self, message: str, tail: str = "") -> None:
+        super().__init__(message)
+        self.tail = tail
+
+
+def _noop(_p: float, _t: str) -> None:
+    return None
+
+
+# ------------------------------------------------------------------
+# Option vocabulary
+# ------------------------------------------------------------------
+CODEC_ALIASES = {
+    "h264": "AVC (H.264)", "avc": "AVC (H.264)", "x264": "AVC (H.264)", "avc (h.264)": "AVC (H.264)",
+    "hevc": "HEVC (H.265)", "h265": "HEVC (H.265)", "x265": "HEVC (H.265)", "hevc (h.265)": "HEVC (H.265)",
+    "av1": "AV1",
+}
+PROFILE_ALIASES = {
+    "smallest": "📦 Smallest File", "balanced": "⚖️ Balanced", "high": "🎥 High Quality",
+    "archive": "🏆 Archive Master", "fast": "⚡ Fast Encode", "social": "📱 Social Media",
+}
+CRF_PROFILES = [k for k in C.PROFILES if k != C.TARGET_PROFILE]
+MODES = ("crf", "auto", "target")
+X26X_PRESETS = ["veryfast", "fast", "medium", "slow"]
+AV1_PRESETS = ["4", "5", "6", "7", "8"]
+AUDIO_KBPS = [64, 96, 128, 160, 192]
+CONTENT_TUNES = ["Auto", "Film / live-action", "Animation", "Screen / UGC-graphics", "Grain-heavy"]
+SCALES = ["Source", "480p", "720p", "1080p", "2160p"]
+LOGO_POS = ["Top right", "Top left", "Bottom right", "Bottom left"]
+BOOL_KEYS = [
+    "denoise", "deblock", "sharpen", "color", "hdr_sdr", "interp",
+    "grain_removal", "deband", "strict_vbv", "eight_bit", "cap_peak_bitrate", "compute_metrics",
+]
+
+
+def resolve_codec(v: Any) -> str:
+    key = str(v or "").strip().lower()
+    if key in CODEC_ALIASES:
+        return CODEC_ALIASES[key]
+    for name in ("AVC (H.264)", "HEVC (H.265)", "AV1"):
+        if key == name.lower():
+            return name
+    raise ValueError(f"unknown codec '{v}' (use h264, hevc or av1)")
+
+
+def resolve_profile(v: Any) -> str:
+    key = str(v or "").strip()
+    if not key:
+        return "⚖️ Balanced"
+    if key.lower() in PROFILE_ALIASES:
+        return PROFILE_ALIASES[key.lower()]
+    if key in CRF_PROFILES:
+        return key
+    raise ValueError(f"unknown profile '{v}' (use one of: {', '.join(PROFILE_ALIASES)})")
+
+
+def profile_defaults(profile_name: str, codec: str) -> Dict[str, Any]:
+    prof = C.PROFILES[profile_name]
+    key = {"AV1": "av1", "HEVC (H.265)": "hevc"}.get(codec, "h264")
+    return {"crf": int(prof[key]["crf"]), "preset": str(prof[key]["preset"])}
+
+
+def _num(raw: Dict[str, Any], key: str, lo: float, hi: float, default: float, cast=float):
+    v = raw.get(key, None)
+    if v is None or v == "":
+        return cast(default)
+    try:
+        n = cast(float(v))
+    except (TypeError, ValueError):
+        raise ValueError(f"'{key}' must be a number")
+    if not (lo <= n <= hi):
+        raise ValueError(f"'{key}' must be between {lo:g} and {hi:g}")
+    return n
+
+
+def _choice(raw: Dict[str, Any], key: str, allowed: List[Any], default: Any):
+    v = raw.get(key, None)
+    if v is None or v == "":
+        return default
+    if isinstance(allowed[0], int):
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"'{key}' must be one of {allowed}")
+    if v not in allowed:
+        raise ValueError(f"'{key}' must be one of {allowed}")
+    return v
+
+
+def _bool(v: Any) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+def normalize_options(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Validate and complete user options (from the web UI or CLI). Raises ValueError on bad input."""
+    raw = dict(raw or {})
+    mode = str(raw.get("mode") or "crf").lower()
+    if mode not in MODES:
+        raise ValueError(f"'mode' must be one of {list(MODES)}")
+    o: Dict[str, Any] = {"mode": mode}
+    for k in BOOL_KEYS:
+        o[k] = _bool(raw.get(k, k == "compute_metrics"))
+    o["scale_to"] = _choice(raw, "scale_to", SCALES, "Source")
+    o["content_tune"] = _choice(raw, "content_tune", CONTENT_TUNES, "Auto")
+    o["logo_pos"] = _choice(raw, "logo_pos", LOGO_POS, "Top right")
+    o["logo_scale"] = _num(raw, "logo_scale", 5, 35, 14, int)
+
+    if mode == "target":
+        o["profile"] = C.TARGET_PROFILE
+        o["codec"] = resolve_codec(raw.get("codec") or "h264")
+        o["preset"] = _choice(raw, "preset", X26X_PRESETS, "medium")
+        o["target_mb"] = _num(raw, "target_mb", 1, 20000, 25.0)
+        o["audio_kbps"] = _choice(raw, "audio_kbps", AUDIO_KBPS, 128)
+        o["safety_margin_pct"] = _num(raw, "safety_margin_pct", 1, 15, 3.0)
+        o["cap_peak_bitrate"] = False
+        o["content_tune"] = "Auto"
+    else:
+        o["profile"] = resolve_profile(raw.get("profile"))
+        prof = C.PROFILES[o["profile"]]
+        o["codec"] = resolve_codec(raw.get("codec") or prof["default_codec"])
+        d = profile_defaults(o["profile"], o["codec"])
+        o["crf"] = _num(raw, "crf", 14, 45, d["crf"], int)
+        o["preset"] = _choice(raw, "preset", AV1_PRESETS if o["codec"] == "AV1" else X26X_PRESETS, d["preset"])
+        o["target_vmaf"] = _num(raw, "target_vmaf", 80, 98, 93, int)
+    return o
+
+
+# ------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------
+def _scaled(progress: Progress, lo: float, hi: float) -> Progress:
+    return lambda p, t: progress(lo + (hi - lo) * max(0.0, min(1.0, p)), t)
+
+
+def read_media(path: Path) -> Dict[str, Any]:
+    """Probe a file; raises TaskError if it is not a readable video."""
+    err = C.validate_upload(path, "video")
+    if err:
+        raise TaskError(f"{path.name}: {err}")
+    meta = C.media(path)
+    if not meta.get("width") or not meta.get("height"):
+        raise TaskError(f"{path.name}: no video stream found")
+    return meta
+
+
+def csv_log(row: Dict[str, Any]) -> None:
+    try:
+        C.csvrow(row)
+    except Exception:
+        pass
+
+
+def read_history(limit: int = 200) -> List[Dict[str, str]]:
+    p = C.LOG_DIR / "sessions.csv"
+    if not p.exists():
+        return []
+    try:
+        with p.open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        return rows[-limit:][::-1]
+    except Exception:
+        return []
+
+
+# ------------------------------------------------------------------
+# Encode
+# ------------------------------------------------------------------
+def run_encode(
+    src: Path,
+    raw_options: Optional[Dict[str, Any]] = None,
+    logo: Optional[Path] = None,
+    progress: Progress = _noop,
+    src_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Encode one file in crf / auto (VMAF-targeted) / target-size mode. Returns a result dict."""
+    o = normalize_options(raw_options)
+    meta = src_meta or read_media(src)
+    sid = uuid.uuid4().hex
+    mode = o["mode"]
+    info: Dict[str, Any] = {}
+
+    enh = {k: o[k] for k in ("denoise", "deblock", "sharpen", "color", "hdr_sdr", "interp",
+                             "grain_removal", "deband", "strict_vbv", "eight_bit")}
+    enh["scale_to"] = o["scale_to"]
+
+    if mode == "target":
+        opts = dict(enh, codec=o["codec"], preset=o["preset"], target_mb=o["target_mb"],
+                    audio_kbps=o["audio_kbps"], safety_margin_pct=o["safety_margin_pct"])
+        out, log, md = C.encode_two_pass(src, opts, meta, sid, cb=progress)
+        crf_used = None
+    else:
+        profile = C.PROFILES[o["profile"]]
+        opts = dict(
+            enh, codec=o["codec"], crf=o["crf"], preset=o["preset"], profile=o["profile"],
+            content_tune=o["content_tune"], cap_peak_bitrate=o["cap_peak_bitrate"],
+            image_mode="Watermark / logo overlay" if logo else "Ignore image",
+            logo_pos=o["logo_pos"], logo_scale=o["logo_scale"],
+        )
+        enc_progress = progress
+        if mode == "auto":
+            steps = {"n": 0}
+
+            def _log(msg: str) -> None:
+                steps["n"] += 1
+                progress(min(0.18, 0.03 * steps["n"]), msg)
+
+            progress(0.01, f"Searching the highest CRF that reaches VMAF {o['target_vmaf']}…")
+            found = C.auto_crf_for_vmaf(src, meta, o["codec"], o["preset"], float(o["target_vmaf"]),
+                                        opts, profile, log_fn=_log)
+            opts["crf"] = int(found["crf"])
+            info["auto_crf"] = {k: found.get(k) for k in ("crf", "vmaf", "met_target", "history")}
+            enc_progress = _scaled(progress, 0.2, 1.0)
+            progress(0.2, f"Auto-CRF chose CRF {opts['crf']}" + ("" if found.get("met_target") else " (target not reachable — best quality used)"))
+        out, log, md = C.encode_video(src, logo, opts, meta, sid, cb=enc_progress)
+        crf_used = opts["crf"]
+
+    if not out:
+        raise TaskError(md.get("error", "Encoding failed"), md.get("tail", ""))
+
+    dm = C.media(out)
+    saved = (1 - dm["size_mb"] / meta["size_mb"]) * 100 if meta.get("size_mb") else 0.0
+    metrics: Dict[str, Any] = {}
+    if o["compute_metrics"]:
+        progress(0.97, "Computing quality metrics…")
+        metrics = C.quality_metrics(src, out, sid, quick=True)
+
+    csv_log({
+        "timestamp": datetime.now().isoformat(timespec="seconds"), "source": src.name, "output": out.name,
+        "mode": {"crf": "Standard CRF", "auto": "Auto-CRF (VMAF)", "target": "Two-pass Target Size"}[mode],
+        "profile": o["profile"], "codec": o["codec"], "actual_encoder": md.get("actual_encoder", ""),
+        "crf": crf_used if crf_used is not None else "", "preset": o["preset"],
+        "target_mb": o.get("target_mb", "") if mode == "target" else "",
+        "source_mb": round(meta["size_mb"], 3), "output_mb": round(dm["size_mb"], 3), "saved_pct": round(saved, 2),
+        "grain_removal": o["grain_removal"], "deband": o["deband"], "strict_vbv": o["strict_vbv"],
+        "PSNR": metrics.get("PSNR"), "SSIM": metrics.get("SSIM"),
+        "VMAF": metrics.get("VMAF"), "VMAF_proxy": metrics.get("VMAF_proxy"), "log": str(log),
+    })
+    progress(1.0, "Done")
+    result = {
+        "output": out.name, "output_path": str(out), "mime": md.get("mime", "video/mp4"),
+        "source": src.name, "source_meta": meta, "output_meta": dm,
+        "size_mb": round(dm["size_mb"], 3), "source_mb": round(meta["size_mb"], 3), "saved_pct": round(saved, 2),
+        "encoder": md.get("actual_encoder", ""), "warning": md.get("warning", ""),
+        "mode": mode, "codec": o["codec"], "crf": crf_used, "preset": o["preset"],
+        "pix_fmt": dm.get("pix_fmt", ""), "bit_depth": dm.get("bit_depth", 8),
+        "metrics": metrics, "log": Path(str(log)).name, "options": o,
+    }
+    if mode == "target":
+        result["target"] = {
+            "target_mb": o["target_mb"], "actual_mb": round(md.get("actual_mb", dm["size_mb"]), 3),
+            "met_target": bool(md.get("met_target")), "attempts": md.get("attempts", 1),
+            "video_kbps": md.get("target_video_kbps"),
+        }
+    result.update(info)
+    return result
+
+
+def run_batch(
+    sources: List[Path], raw_options: Optional[Dict[str, Any]] = None, progress: Progress = _noop,
+) -> Dict[str, Any]:
+    """Encode several files with the same settings; outputs are bundled into a ZIP."""
+    rows, outs = [], []
+    n = max(1, len(sources))
+    for i, src in enumerate(sources):
+        sub = _scaled(progress, i / n, (i + 1) / n)
+        sub(0, f"[{i + 1}/{n}] {src.name}")
+        try:
+            r = run_encode(src, dict(raw_options or {}, compute_metrics=False), progress=lambda p, t, s=sub, nm=src.name: s(p, f"[{nm}] {t}"))
+            rows.append({"file": src.name, "output": r["output"], "size_mb": r["size_mb"], "saved_pct": r["saved_pct"],
+                         "encoder": r["encoder"], "status": "done"})
+            outs.append(Path(r["output_path"]))
+        except TaskError as e:
+            rows.append({"file": src.name, "output": "", "size_mb": None, "saved_pct": None, "encoder": "",
+                         "status": f"failed: {e}"})
+    zip_name = ""
+    if outs:
+        zp = C.OUT_DIR / f"batch_{int(time.time())}.zip"
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in outs:
+                z.write(p, p.name)
+        zip_name = zp.name
+    progress(1.0, "Batch complete")
+    return {"rows": rows, "zip": zip_name}
+
+
+# ------------------------------------------------------------------
+# Quality, sweep, QC, ABR
+# ------------------------------------------------------------------
+def run_metrics(ref: Path, dist: Path, full: bool = False, progress: Progress = _noop) -> Dict[str, Any]:
+    read_media(ref)
+    read_media(dist)
+    progress(0.05, "Running FFmpeg analysis…")
+    m = C.quality_metrics(ref, dist, uuid.uuid4().hex, quick=not full)
+    progress(1.0, "Done")
+    if not m:
+        raise TaskError("Could not compute metrics (are both files readable videos?)")
+    return {"metrics": m, "window": "full duration" if full else "first 60 s",
+            "true_vmaf": "VMAF" in m}
+
+
+def find_knee(rows: List[Dict[str, Any]]) -> Optional[int]:
+    """Index of the 'knee' (diminishing returns) in size-vs-VMAF — max distance from the chord."""
+    pts = [(float(r["size_mb"]), float(r["vmaf"]), i) for i, r in enumerate(rows)
+           if r.get("vmaf") is not None and r.get("size_mb") is not None]
+    if len(pts) < 3:
+        return None
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    xr, yr = max(xs) - min(xs), max(ys) - min(ys)
+    if xr <= 1e-9 or yr <= 1e-9:
+        return None
+    xn = [(x - min(xs)) / xr for x in xs]
+    yn = [(y - min(ys)) / yr for y in ys]
+    x1, y1, x2, y2 = xn[0], yn[0], xn[-1], yn[-1]
+    den = ((y2 - y1) ** 2 + (x2 - x1) ** 2) ** 0.5 + 1e-9
+    d = [abs((y2 - y1) * xn[i] - (x2 - x1) * yn[i] + x2 * y1 - y2 * x1) / den for i in range(len(pts))]
+    return pts[max(range(len(d)), key=d.__getitem__)][2]
+
+
+def run_sweep(
+    src: Path, codec: str = "h264", profile: str = "balanced", start: int = 22, end: int = 38,
+    step: int = 4, sample_sec: Optional[float] = 60.0, progress: Progress = _noop,
+) -> Dict[str, Any]:
+    codec_n, profile_n = resolve_codec(codec), resolve_profile(profile)
+    if not (14 <= start < end <= 51) or not (1 <= step <= 10):
+        raise ValueError("sweep needs 14 <= start < end <= 51 and 1 <= step <= 10")
+    meta = read_media(src)
+    crfs = list(range(int(start), int(end) + 1, int(step)))
+    rows: List[Dict[str, Any]] = []
+    for i, crf in enumerate(crfs):
+        sub = _scaled(progress, i / len(crfs), (i + 1) / len(crfs))
+        sid = uuid.uuid4().hex
+        opts = dict(codec=codec_n, crf=crf, preset="6" if codec_n == "AV1" else "fast", profile=profile_n,
+                    denoise=False, sharpen=False, deblock=False, color=False, hdr_sdr=False, interp=False,
+                    scale_to="Source", image_mode="Ignore image", logo_pos="Top right", logo_scale=14)
+        out, _log, md = C.encode_video(src, None, opts, meta, sid, cb=lambda p, t, s=sub, c=crf: s(p * 0.8, f"CRF {c} · {t}"), trim_seconds=sample_sec)
+        if not out:
+            continue
+        sub(0.85, f"CRF {crf} · scoring…")
+        qm = C.quality_metrics(src, out, sid, quick=sample_sec is not None, limit_sec=sample_sec)
+        dm = C.media(out)
+        rows.append({"crf": crf, "size_mb": round(dm["size_mb"], 3), "bitrate_kbps": round(dm["bitrate_kbps"]),
+                     "psnr": qm.get("PSNR"), "ssim": qm.get("SSIM"),
+                     "vmaf": qm.get("VMAF", qm.get("VMAF_proxy")), "true_vmaf": "VMAF" in qm,
+                     "encoder": md.get("actual_encoder", ""), "file": out.name})
+    if not rows:
+        raise TaskError("Sweep produced no results")
+    k = find_knee(rows)
+    progress(1.0, "Sweep complete")
+    return {"rows": rows, "knee_index": k, "knee_crf": rows[k]["crf"] if k is not None else None}
+
+
+def run_qc_task(
+    path: Path, spec: str = "🌐 Web / VOD Generic", full: bool = False, progress: Progress = _noop,
+) -> Dict[str, Any]:
+    if spec not in C.QC_SPECS:
+        aliases = {s.split(" ", 1)[1].lower(): s for s in C.QC_SPECS}
+        match = [v for k, v in aliases.items() if spec.lower() in k]
+        if len(match) != 1:
+            raise ValueError(f"unknown QC spec '{spec}'. Options: {list(C.QC_SPECS)}")
+        spec = match[0]
+    meta = read_media(path)
+    progress(0.05, "Running container / video / audio QC probes…")
+    rep = C.run_qc(path, meta, spec, uuid.uuid4().hex, run_filters=True, sample_seconds=None if full else 60.0)
+    progress(1.0, "QC complete")
+    return rep
+
+
+def run_abr(
+    src: Path, fmt: str = "hls", audio_kbps: int = 128, per_title: str = "none",
+    target_vmaf: int = 93, sample_sec: int = 8, progress: Progress = _noop,
+) -> Dict[str, Any]:
+    """HLS and/or DASH ladder. per_title: none | fast (heuristic) | measured (VMAF-targeted)."""
+    fmt = fmt.lower()
+    if fmt not in ("hls", "dash", "both"):
+        raise ValueError("format must be hls, dash or both")
+    if per_title not in ("none", "fast", "measured"):
+        raise ValueError("per_title must be none, fast or measured")
+    meta = read_media(src)
+    sid = uuid.uuid4().hex
+    ladder: Optional[List[Dict[str, Any]]] = None
+    if per_title == "fast":
+        progress(0.05, "Sampling motion and spatial complexity…")
+        score = C.analyze_complexity(src, meta.get("duration", 0), sid)
+        ladder = C.per_title_ladder(meta, score)
+    elif per_title == "measured":
+        progress(0.05, "Probing each resolution rung (VMAF-targeted)…")
+        ladder = C.per_title_ladder_measured(src, meta, float(target_vmaf), float(sample_sec))
+    fps = meta.get("fps")
+    zp = C.OUT_DIR / f"abr_package_{int(time.time())}.zip"
+    errors: List[str] = []
+    files: List[str] = []
+    manifests: Dict[str, str] = {}
+    ok_any = False
+    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+        if fmt in ("hls", "both"):
+            progress(0.25, "Building HLS ladder…")
+            master, _log, errs = C.make_hls(src, sid, ladder=ladder, audio_bitrate=int(audio_kbps), source_fps=fps, format="hls")
+            errors += [f"[HLS] {e}" for e in errs]
+            if master.exists():
+                for pf in sorted(master.parent.glob("*")):
+                    z.write(pf, f"hls/{pf.name}")
+                    files.append(f"hls/{pf.name}")
+                manifests["master.m3u8"] = master.read_text()
+                ok_any = True
+        if fmt in ("dash", "both"):
+            progress(0.65, "Building DASH package…")
+            mpd, _log2, errs2 = C.make_dash(src, sid + "_dash", ladder=ladder, audio_bitrate=int(audio_kbps), source_fps=fps)
+            errors += [f"[DASH] {e}" for e in errs2]
+            if mpd.exists():
+                for pf in sorted(mpd.parent.glob("*")):
+                    z.write(pf, f"dash/{pf.name}")
+                    files.append(f"dash/{pf.name}")
+                manifests["manifest.mpd"] = mpd.read_text()
+                ok_any = True
+    if not ok_any:
+        raise TaskError("No packaging output was produced.", "\n".join(errors))
+    progress(1.0, "ABR package ready")
+    return {"zip": zp.name, "zip_path": str(zp), "files": files, "manifests": manifests, "errors": errors,
+            "ladder": ladder or C.DEFAULT_LADDER, "per_title": per_title}
+
+
+def diagnostics() -> Dict[str, Any]:
+    info = C.ffinfo()
+    return {
+        "ffmpeg": bool(info["ffmpeg"]), "ffprobe": bool(info["ffprobe"]), "version": info.get("version", ""),
+        "features": {
+            "H.264 (libx264)": C.has_encoder("libx264"), "HEVC (libx265)": C.has_encoder("libx265"),
+            "AV1 (SVT-AV1)": C.has_encoder("libsvtav1"), "AV1 (libaom, fallback)": C.has_encoder("libaom-av1"),
+            "VMAF (libvmaf)": C.has_filter("libvmaf"), "Per-title analysis (signalstats)": C.has_filter("signalstats"),
+            "Grain mgmt (nlmeans)": C.has_filter("nlmeans"), "Debanding (deband)": C.has_filter("deband"),
+            "HDR→SDR (zscale+tonemap)": C.has_filter("zscale") and C.has_filter("tonemap"),
+            "Loudness (ebur128)": C.has_filter("ebur128"), "DASH muxer": C.has_muxer("dash"),
+        },
+        "work_dir": str(C.WORK),
+    }
+
+
+# ============================================================================
+# 3/5  WEB SERVER — JSON API, job queue, uploads, range streaming, security gate
+# ============================================================================
+
+VERSION = "5.0"
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".ts"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
+LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]"}
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+mimetypes.add_type("application/vnd.apple.mpegurl", ".m3u8")
+mimetypes.add_type("application/dash+xml", ".mpd")
+mimetypes.add_type("video/mp4", ".m4v")
+
+
+class HttpError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# ------------------------------------------------------------------
+# Registry of files the UI can refer to by id
+# ------------------------------------------------------------------
+class Registry:
+    def __init__(self) -> None:
+        self._items: Dict[str, Dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def add(self, path: Path, kind: str, name: Optional[str] = None, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        item = {
+            "id": uuid.uuid4().hex[:12], "name": name or path.name, "kind": kind, "path": str(path),
+            "meta": meta, "size_mb": round(path.stat().st_size / 1048576, 3), "created": time.time(),
+        }
+        with self._lock:
+            self._items[item["id"]] = item
+        return item
+
+    def get(self, fid: str, kinds: Tuple[str, ...] = ("video", "image", "output")) -> Dict[str, Any]:
+        with self._lock:
+            item = self._items.get(fid)
+        if not item or item["kind"] not in kinds:
+            raise HttpError(404, "Unknown file — upload it again.")
+        if not Path(item["path"]).exists():
+            with self._lock:
+                self._items.pop(fid, None)
+            raise HttpError(410, "That file has expired (old files are cleaned up automatically).")
+        return item
+
+    def remove(self, fid: str) -> None:
+        with self._lock:
+            item = self._items.pop(fid, None)
+        if item:
+            try:
+                Path(item["path"]).unlink()
+            except Exception:
+                pass
+
+    def public_list(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._items.values())
+        out = []
+        for it in sorted(items, key=lambda x: x["created"], reverse=True):
+            if Path(it["path"]).exists():
+                out.append({k: it[k] for k in ("id", "name", "kind", "meta", "size_mb", "created")})
+        return out
+
+
+# ------------------------------------------------------------------
+# Jobs
+# ------------------------------------------------------------------
+class Job:
+    def __init__(self, jtype: str, title: str, fn: Callable[["Job"], Dict[str, Any]]) -> None:
+        self.id = uuid.uuid4().hex[:10]
+        self.type, self.title, self.fn = jtype, title, fn
+        self.state = "queued"
+        self.progress = 0.0
+        self.message = "Queued"
+        self.result: Optional[Dict[str, Any]] = None
+        self.error: Optional[str] = None
+        self.tail = ""
+        self.created = time.time()
+        self.started: Optional[float] = None
+        self.finished: Optional[float] = None
+        self.token = C.CancelToken()
+
+    def update(self, frac: float, text: str) -> None:
+        self.progress = max(0.0, min(1.0, float(frac)))
+        self.message = text
+
+    def public(self, full: bool = True) -> Dict[str, Any]:
+        d = {
+            "id": self.id, "type": self.type, "title": self.title, "state": self.state,
+            "progress": round(self.progress, 4), "message": self.message, "error": self.error,
+            "created": self.created, "started": self.started, "finished": self.finished,
+        }
+        if full:
+            d["result"] = self.result
+            d["tail"] = self.tail
+        return d
+
+
+class JobManager:
+    def __init__(self, workers: int = 1, keep: int = 200) -> None:
+        self.q: "queue.Queue[Job]" = queue.Queue()
+        self.jobs: Dict[str, Job] = {}
+        self.keep = keep
+        self._lock = threading.Lock()
+        for i in range(max(1, workers)):
+            threading.Thread(target=self._worker, name=f"vf-worker-{i}", daemon=True).start()
+
+    def submit(self, jtype: str, title: str, fn: Callable[[Job], Dict[str, Any]]) -> Job:
+        job = Job(jtype, title, fn)
+        with self._lock:
+            self.jobs[job.id] = job
+            if len(self.jobs) > self.keep:   # drop the oldest finished jobs
+                for jid in [j.id for j in sorted(self.jobs.values(), key=lambda j: j.created) if j.finished][: len(self.jobs) - self.keep]:
+                    self.jobs.pop(jid, None)
+        self.q.put(job)
+        return job
+
+    def get(self, jid: str) -> Job:
+        with self._lock:
+            job = self.jobs.get(jid)
+        if not job:
+            raise HttpError(404, "Unknown job")
+        return job
+
+    def list(self) -> List[Job]:
+        with self._lock:
+            return sorted(self.jobs.values(), key=lambda j: j.created, reverse=True)
+
+    def cancel(self, jid: str) -> Job:
+        job = self.get(jid)
+        if job.state in ("queued", "running"):
+            job.token.cancel()
+            if job.state == "queued":
+                job.state, job.message, job.finished = "cancelled", "Cancelled", time.time()
+        return job
+
+    def cancel_all(self) -> None:
+        for j in self.list():
+            if j.state in ("queued", "running"):
+                j.token.cancel()
+
+    def _worker(self) -> None:
+        while True:
+            job = self.q.get()
+            if job.token.cancelled or job.state == "cancelled":
+                job.state, job.message = "cancelled", "Cancelled"
+                job.finished = job.finished or time.time()
+                continue
+            job.state, job.started, job.message = "running", time.time(), "Starting…"
+            C.set_cancel_token(job.token)
+            try:
+                job.result = job.fn(job)
+                job.state, job.progress, job.message = "done", 1.0, "Done"
+            except C.JobCancelled:
+                job.state, job.message = "cancelled", "Cancelled"
+            except P.TaskError as e:
+                job.state, job.error, job.message, job.tail = "error", str(e), "Failed", e.tail
+            except (ValueError, KeyError) as e:
+                job.state, job.error, job.message = "error", str(e), "Failed"
+            except Exception as e:   # pragma: no cover - last-resort guard
+                job.state, job.error, job.message = "error", f"{type(e).__name__}: {e}", "Failed"
+                job.tail = traceback.format_exc()[-2000:]
+            finally:
+                C.set_cancel_token(None)
+                job.finished = time.time()
+
+
+# ------------------------------------------------------------------
+# Application state + job factories
+# ------------------------------------------------------------------
+class App:
+    def __init__(self, token: Optional[str], loopback_only: bool, workers: int, max_upload_mb: int, verbose: bool) -> None:
+        self.reg = Registry()
+        self.jobs = JobManager(workers)
+        self.token = token
+        self.loopback_only = loopback_only
+        self.max_upload = max_upload_mb * 1048576
+        self.max_upload_mb = max_upload_mb
+        self.verbose = verbose
+        self.workers = workers
+
+    # -- results -> registered, linkable outputs -----------------------------
+    def _register_output(self, r: Dict[str, Any]) -> Dict[str, Any]:
+        path = Path(r.pop("output_path"))
+        meta = r.get("output_meta")
+        item = self.reg.add(path, "output", meta=meta)
+        r["output_id"] = item["id"]
+        r["url"] = f"/files/{item['id']}"
+        r["download_url"] = f"/files/{item['id']}?download=1"
+        return r
+
+    def make_job(self, body: Dict[str, Any]) -> Tuple[str, str, Callable[[Job], Dict[str, Any]]]:
+        t = str(body.get("type", ""))
+        reg = self.reg
+
+        def src(key: str = "file_id") -> Dict[str, Any]:
+            return reg.get(str(body.get(key, "")), ("video", "output"))
+
+        if t == "encode":
+            item = src()
+            opts = body.get("options") or {}
+            P.normalize_options(opts)   # fail fast with a 400 on bad input
+            logo = Path(reg.get(str(body["logo_id"]), ("image",))["path"]) if body.get("logo_id") else None
+            if logo and opts.get("mode") == "target":
+                logo = None
+
+            def fn(job: Job) -> Dict[str, Any]:
+                r = P.run_encode(Path(item["path"]), opts, logo=logo, progress=job.update, src_meta=item.get("meta"))
+                return self._register_output(r)
+
+            return t, f"Encode · {item['name']}", fn
+
+        if t == "batch":
+            ids = body.get("file_ids") or []
+            if not ids or not isinstance(ids, list):
+                raise HttpError(400, "Select at least one file.")
+            items = [reg.get(str(i), ("video", "output")) for i in ids]
+            opts = body.get("options") or {}
+            P.normalize_options(opts)
+
+            def fn(job: Job) -> Dict[str, Any]:
+                r = P.run_batch([Path(i["path"]) for i in items], opts, progress=job.update)
+                for row in r["rows"]:
+                    row["url"] = f"/outputs/{row['output']}" if row.get("output") else ""
+                r["zip_url"] = f"/outputs/{r['zip']}" if r.get("zip") else ""
+                return r
+
+            return t, f"Batch · {len(items)} file(s)", fn
+
+        if t == "metrics":
+            ref, dist = src("ref_id"), src("dist_id")
+            full = bool(body.get("full"))
+            return t, f"Quality · {dist['name']}", lambda job: P.run_metrics(Path(ref["path"]), Path(dist["path"]), full, job.update)
+
+        if t == "sweep":
+            item = src()
+            sample = body.get("sample", 60)
+            sample_sec = None if str(sample).lower() == "full" else float(sample)
+            args = dict(codec=body.get("codec", "h264"), profile=body.get("profile", "balanced"),
+                        start=int(body.get("start", 22)), end=int(body.get("end", 38)), step=int(body.get("step", 4)))
+            return t, f"CRF sweep · {item['name']}", lambda job: P.run_sweep(Path(item["path"]), sample_sec=sample_sec, progress=job.update, **args)
+
+        if t == "qc":
+            item = src()
+            spec, full = str(body.get("spec", "🌐 Web / VOD Generic")), bool(body.get("full"))
+            return t, f"QC · {item['name']}", lambda job: P.run_qc_task(Path(item["path"]), spec, full, job.update)
+
+        if t == "abr":
+            item = src()
+            args = dict(fmt=str(body.get("format", "hls")), audio_kbps=int(body.get("audio_kbps", 128)),
+                        per_title=str(body.get("per_title", "none")), target_vmaf=int(body.get("target_vmaf", 93)),
+                        sample_sec=int(body.get("sample_sec", 8)))
+            if args["fmt"] not in ("hls", "dash", "both") or args["per_title"] not in ("none", "fast", "measured"):
+                raise HttpError(400, "Bad ABR options.")
+
+            def fn(job: Job) -> Dict[str, Any]:
+                r = P.run_abr(Path(item["path"]), progress=job.update, **args)
+                r.pop("zip_path", None)
+                r["zip_url"] = f"/outputs/{r['zip']}"
+                return r
+
+            return t, f"ABR · {item['name']}", fn
+
+        raise HttpError(400, f"Unknown job type '{t}'")
+
+    # -- /api/info -----------------------------------------------------------
+    def info(self) -> Dict[str, Any]:
+        profiles = []
+        for name in P.CRF_PROFILES:
+            prof = C.PROFILES[name]
+            profiles.append({
+                "name": name, "desc": prof["desc"], "default_codec": prof["default_codec"],
+                "defaults": {c: P.profile_defaults(name, c) for c in ("AVC (H.264)", "HEVC (H.265)", "AV1")},
+            })
+        return {
+            "version": VERSION, "diagnostics": P.diagnostics(), "profiles": profiles,
+            "target_profile_desc": C.PROFILES[C.TARGET_PROFILE]["desc"],
+            "codecs": ["AVC (H.264)", "HEVC (H.265)", "AV1"],
+            "presets": {"x26x": P.X26X_PRESETS, "av1": P.AV1_PRESETS}, "audio_kbps": P.AUDIO_KBPS,
+            "content_tunes": P.CONTENT_TUNES, "scales": P.SCALES, "logo_pos": P.LOGO_POS,
+            "qc_specs": list(C.QC_SPECS.keys()), "max_upload_mb": self.max_upload_mb, "workers": self.workers,
+        }
+
+
+# ------------------------------------------------------------------
+# HTTP handler
+# ------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"VideoForge/{VERSION}"
+    protocol_version = "HTTP/1.1"
+
+    @property
+    def app(self) -> App:
+        return self.server.app  # type: ignore[attr-defined]
+
+    # quiet by default
+    def log_message(self, fmt: str, *args: Any) -> None:
+        if self.app.verbose:
+            sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+
+    # -- plumbing ------------------------------------------------------------
+    def _send(self, status: int, body: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")   # tell the client not to reuse this socket
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj: Any, status: int = 200, extra: Optional[Dict[str, str]] = None) -> None:
+        self._send(status, json.dumps(obj).encode(), "application/json; charset=utf-8", extra)
+
+    def _read_body(self) -> bytes:
+        """Consume the request body. Must happen for EVERY POST: unread bytes would be parsed as the
+        start of the next request on a keep-alive connection (browsers always reuse connections)."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n > 1_000_000:
+            self.close_connection = True
+            raise HttpError(413, "Request too large")
+        return self.rfile.read(n) if n > 0 else b""
+
+    def _read_json(self) -> Dict[str, Any]:
+        raw = self._raw or b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            raise HttpError(400, "Body must be JSON")
+        if not isinstance(data, dict):
+            raise HttpError(400, "Body must be a JSON object")
+        return data
+
+    def _gate(self, post: bool) -> None:
+        host = (self.headers.get("Host") or "").strip().lower()
+        hostname = host.rsplit(":", 1)[0] if not host.startswith("[") else host.split("]")[0] + "]"
+        if self.app.loopback_only and hostname not in LOOPBACK:
+            raise HttpError(403, "Forbidden host")
+        if self.app.token:
+            cookie = self.headers.get("Cookie") or ""
+            ok = any(c.strip() == f"vf_token={self.app.token}" for c in cookie.split(";"))
+            if not ok:
+                raise HttpError(401, "Missing or invalid access token. Open the full URL printed in the terminal.")
+        if post:
+            if self.headers.get("X-VideoForge") != "1":
+                raise HttpError(403, "Missing X-VideoForge header")
+            origin = self.headers.get("Origin")
+            if origin and urlparse(origin).netloc.lower() != host:
+                raise HttpError(403, "Cross-origin request blocked")
+
+    def _dispatch(self, method: str) -> None:
+        self._raw: Optional[bytes] = None   # None = request body not consumed (yet)
+        try:
+            url = urlparse(self.path)
+            path, q = url.path, parse_qs(url.query)
+            # token bootstrap: /?token=...  ->  cookie + redirect
+            if method == "GET" and path == "/" and self.app.token and q.get("token", [""])[0] == self.app.token:
+                host = (self.headers.get("Host") or "").lower()
+                if self.app.loopback_only and host.rsplit(":", 1)[0] not in LOOPBACK:
+                    raise HttpError(403, "Forbidden host")
+                self.send_response(302)
+                self.send_header("Set-Cookie", f"vf_token={self.app.token}; HttpOnly; SameSite=Strict; Path=/")
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._gate(post=method in ("POST", "DELETE"))
+            if method == "POST" and path != "/api/upload":   # upload streams its own (large) body
+                self._raw = self._read_body()
+            self._route(method, path, q)
+        except HttpError as e:
+            if method == "POST" and self._raw is None:
+                self.close_connection = True   # body still unread -> the socket can't be reused safely
+            try:
+                self._json({"error": e.message}, e.status)
+            except Exception:
+                pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+        except Exception:   # pragma: no cover
+            traceback.print_exc()
+            try:
+                self._json({"error": "Internal server error"}, 500)
+            except Exception:
+                pass
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_HEAD(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    # -- routing -------------------------------------------------------------
+    def _route(self, method: str, path: str, q: Dict[str, List[str]]) -> None:
+        a = self.app
+        if method == "GET":
+            if path == "/":
+                html = INDEX_HTML.encode("utf-8")
+                csp = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                       "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'")
+                return self._send(200, html, "text/html; charset=utf-8", {"Content-Security-Policy": csp})
+            if path == "/api/info":
+                return self._json(a.info())
+            if path == "/api/files":
+                return self._json({"files": a.reg.public_list()})
+            if path == "/api/jobs":
+                return self._json({"jobs": [j.public(full=False) for j in a.jobs.list()]})
+            m = re.fullmatch(r"/api/jobs/([0-9a-f]{10})", path)
+            if m:
+                return self._json(a.jobs.get(m.group(1)).public())
+            if path == "/api/history":
+                return self._json({"rows": P.read_history()})
+            m = re.fullmatch(r"/api/log/([A-Za-z0-9_.\-]+)", path)
+            if m:
+                return self._serve_log(m.group(1))
+            m = re.fullmatch(r"/files/([0-9a-f]{12})", path)
+            if m:
+                item = a.reg.get(m.group(1))
+                return self._serve_file(Path(item["path"]), item["name"] if q.get("download") else None)
+            m = re.fullmatch(r"/outputs/([A-Za-z0-9_.\-]+)", path)
+            if m and SAFE_NAME.match(m.group(1)):
+                f = C.OUT_DIR / m.group(1)
+                if f.is_file():
+                    return self._serve_file(f, f.name if q.get("download", ["1"]) else None)
+            raise HttpError(404, "Not found")
+
+        # POST
+        if path == "/api/upload":
+            return self._upload(q)
+        if path == "/api/jobs":
+            t, title, fn = a.make_job(self._read_json())
+            job = a.jobs.submit(t, title, fn)
+            return self._json(job.public(full=False), 201)
+        m = re.fullmatch(r"/api/jobs/([0-9a-f]{10})/cancel", path)
+        if m:
+            return self._json(a.jobs.cancel(m.group(1)).public(full=False))
+        m = re.fullmatch(r"/api/files/([0-9a-f]{12})/delete", path)
+        if m:
+            a.reg.remove(m.group(1))
+            return self._json({"ok": True})
+        raise HttpError(404, "Not found")
+
+    # -- handlers ------------------------------------------------------------
+    def _upload(self, q: Dict[str, List[str]]) -> None:
+        a = self.app
+        name = (q.get("name", [""])[0] or "").strip()
+        kind = q.get("kind", ["video"])[0]
+        if kind not in ("video", "image"):
+            raise HttpError(400, "kind must be video or image")
+        ext = Path(name).suffix.lower()
+        if ext not in (VIDEO_EXT if kind == "video" else IMAGE_EXT):
+            raise HttpError(400, f"Unsupported file type '{ext or '?'}'.")
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length <= 0:
+            raise HttpError(411, "Content-Length required")
+        if length > a.max_upload:
+            self.close_connection = True   # we will not read the body
+            raise HttpError(413, f"File is larger than the {a.max_upload_mb} MB limit.")
+        dest = C.IN_DIR / f"{int(time.time())}_{uuid.uuid4().hex[:6]}_{C.clean(name)}{ext}"
+        remaining = length
+        try:
+            with dest.open("wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+        if remaining > 0:
+            dest.unlink(missing_ok=True)
+            self.close_connection = True
+            raise HttpError(400, "Upload interrupted.")
+        err = C.validate_upload(dest, kind)
+        meta = None
+        if not err and kind == "video":
+            meta = C.media(dest)
+            if not meta.get("width") or not meta.get("height"):
+                err = "no video stream found"
+        if err:
+            dest.unlink(missing_ok=True)
+            raise HttpError(400, f"Rejected '{name}': {err}.")
+        item = a.reg.add(dest, kind, name=name, meta=meta)
+        self._json({k: item[k] for k in ("id", "name", "kind", "meta", "size_mb", "created")}, 201)
+
+    def _serve_log(self, name: str) -> None:
+        f = C.LOG_DIR / name
+        if not f.is_file():
+            raise HttpError(404, "No such log")
+        with f.open("rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 40000))
+            data = fh.read()
+        self._send(200, data, "text/plain; charset=utf-8")
+
+    def _serve_file(self, path: Path, download_name: Optional[str]) -> None:
+        size = path.stat().st_size
+        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        start, end, status = 0, size - 1, 200
+        rng = self.headers.get("Range")
+        if rng:
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+            if not m or (m.group(1) == "" and m.group(2) == ""):
+                raise HttpError(400, "Bad Range header")
+            s, e = m.groups()
+            if s == "":
+                start, end = max(0, size - int(e)), size - 1
+            else:
+                start, end = int(s), (int(e) if e else size - 1)
+            if start >= size or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            end = min(end, size - 1)
+            status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if download_name:
+            safe = re.sub(r"[^A-Za-z0-9_.\- ]+", "_", download_name)
+            self.send_header("Content-Disposition", f'attachment; filename="{safe}"')
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with path.open("rb") as f:
+            f.seek(start)
+            left = length
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+
+# ------------------------------------------------------------------
+# Start-up helpers
+# ------------------------------------------------------------------
+def create_server(
+    host: str = "127.0.0.1", port: int = 8765, token: Optional[str] = None, workers: int = 1,
+    max_upload_mb: int = 4096, verbose: bool = False,
+) -> Tuple[ThreadingHTTPServer, App]:
+    loopback = host in LOOPBACK or host == "localhost"
+    if not loopback and not token:
+        token = secrets.token_urlsafe(16)   # never expose an unauthenticated server to the network
+    app = App(token, loopback, workers, max_upload_mb, verbose)
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.daemon_threads = True
+    httpd.app = app  # type: ignore[attr-defined]
+    return httpd, app
+
+
+def _cleanup_loop() -> None:
+    while True:
+        try:
+            C.cleanup_all()
+        except Exception:
+            pass
+        time.sleep(3600)
+
+
+def serve(
+    host: str = "127.0.0.1", port: int = 8765, token: Optional[str] = None, workers: int = 1,
+    max_upload_mb: int = 4096, open_browser: bool = False, verbose: bool = False,
+) -> int:
+    info = C.ffinfo()
+    if not (info["ffmpeg"] and info["ffprobe"]):
+        print("ERROR: ffmpeg/ffprobe not found on PATH. Install FFmpeg first (see README).", file=sys.stderr)
+        return 2
+    httpd, app = None, None
+    for p in range(port, port + 20):   # next free port if busy
+        try:
+            httpd, app = create_server(host, p, token, workers, max_upload_mb, verbose)
+            port = p
+            break
+        except OSError:
+            continue
+    if httpd is None or app is None:
+        print(f"ERROR: could not bind {host}:{port}-{port + 19}", file=sys.stderr)
+        return 2
+    threading.Thread(target=_cleanup_loop, daemon=True).start()
+    shown = host
+    if host in ("0.0.0.0", "::"):          # show a reachable address instead of the wildcard
+        try:
+            shown = socket.gethostbyname(socket.gethostname())
+        except OSError:
+            shown = "localhost"
+    url = f"http://{shown}:{port}/" + (f"?token={app.token}" if app.token else "")
+    print(f"\n  VideoForge Studio {VERSION}  —  no Streamlit, no pip dependencies")
+    print(f"  FFmpeg : {info['version'][:60]}")
+    print(f"  Work   : {C.WORK}")
+    print(f"  Open   : {url}")
+    if not app.loopback_only:
+        print("  NOTE   : listening on the network — anyone with this URL (it contains the access token) can use it.")
+    print("  Stop   : Ctrl+C\n")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down…")
+    finally:
+        app.jobs.cancel_all()
+        httpd.server_close()
+    return 0
+
+
+# ============================================================================
+# 4/5  WEB UI — single-page app served at /
+# ============================================================================
+
+INDEX_HTML = r'''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VideoForge Studio</title>
+<!-- Created using Anthropic Claude. Keep on internal versions until reviewed and verified by a human. -->
+<style>
+:root{
+  --bg:#f4f7fb; --card:#fff; --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --brand:#2563eb; --brand-ink:#fff;
+  --ok:#047857; --ok-bg:#d1fae5; --warn:#92400e; --warn-bg:#fef3c7; --err:#b91c1c; --err-bg:#fee2e2;
+  --info:#1e3a8a; --info-bg:#dbeafe; --chip:#eff6ff; --radius:14px;
+}
+@media (prefers-color-scheme: dark){
+  :root{ --bg:#0b1220; --card:#111a2e; --ink:#e5edf9; --muted:#8a9bb8; --line:#223049; --brand:#3b82f6;
+    --ok:#6ee7b7; --ok-bg:#064e3b; --warn:#fcd34d; --warn-bg:#451a03; --err:#fca5a5; --err-bg:#450a0a;
+    --info:#bfdbfe; --info-bg:#172554; --chip:#16233f; }
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+header{padding:18px 24px;display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;border-bottom:1px solid var(--line);background:var(--card)}
+header h1{margin:0;font-size:1.35rem;letter-spacing:-.02em}
+header h1 small{font-weight:600;color:var(--ok);font-size:.8rem;margin-left:6px}
+.badges{display:flex;flex-wrap:wrap;gap:6px}
+.badge{font-size:.74rem;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--chip);border:1px solid var(--line)}
+.badge.off{opacity:.55}
+main{display:grid;grid-template-columns:320px minmax(0,1fr);gap:18px;padding:18px 24px;max-width:1500px;margin:0 auto}
+@media (max-width:980px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px}
+.card h2{margin:0 0 10px;font-size:.78rem;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.sticky{position:sticky;top:12px;align-self:start}
+.drop{border:2px dashed var(--line);border-radius:12px;padding:18px;text-align:center;color:var(--muted);cursor:pointer;transition:.15s}
+.drop.over,.drop:hover{border-color:var(--brand);color:var(--brand)}
+.files{margin-top:12px;display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow:auto}
+.file{border:1px solid var(--line);border-radius:10px;padding:8px 10px;cursor:pointer;display:flex;gap:8px;align-items:flex-start}
+.file.active{border-color:var(--brand);background:var(--chip)}
+.file .nm{font-weight:600;word-break:break-all;font-size:.86rem}
+.file .mt{font-size:.74rem;color:var(--muted)}
+.file .x{margin-left:auto;border:0;background:none;color:var(--muted);cursor:pointer;font-size:1rem;padding:0 4px}
+.tag{font-size:.65rem;font-weight:700;padding:1px 6px;border-radius:6px;background:var(--info-bg);color:var(--info);margin-right:4px}
+nav.tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
+nav.tabs button{border:1px solid var(--line);background:var(--card);color:var(--ink);padding:8px 14px;border-radius:10px;font-weight:600;cursor:pointer}
+nav.tabs button.on{background:var(--chip);border-color:var(--brand);color:var(--brand)}
+section.pane{display:none}
+section.pane.on{display:block}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:.8rem;font-weight:600;color:var(--muted)}
+label.f span.v{color:var(--ink);font-weight:700;float:right}
+select,input[type=number],input[type=text]{width:100%;padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit}
+input[type=range]{width:100%}
+.seg{display:flex;gap:6px;flex-wrap:wrap}
+.seg label{flex:1 1 150px;border:1px solid var(--line);border-radius:10px;padding:10px;cursor:pointer;background:var(--card)}
+.seg input{display:none}
+.seg label.on{border-color:var(--brand);background:var(--chip)}
+.seg b{display:block}
+.seg small{color:var(--muted)}
+.checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:6px 14px}
+.checks label{display:flex;gap:8px;align-items:center;font-size:.88rem}
+details{margin-top:12px;border:1px solid var(--line);border-radius:10px;padding:8px 12px}
+summary{cursor:pointer;font-weight:700}
+button.primary{background:var(--brand);color:var(--brand-ink);border:0;border-radius:10px;padding:11px 20px;font-weight:700;cursor:pointer;font-size:.95rem}
+button.primary:disabled{opacity:.5;cursor:not-allowed}
+button.ghost{background:none;border:1px solid var(--line);color:var(--ink);border-radius:9px;padding:6px 12px;font-weight:600;cursor:pointer}
+a.btn{display:inline-block;text-decoration:none;background:var(--ok-bg);color:var(--ok);border-radius:9px;padding:8px 14px;font-weight:700}
+.strip{border-radius:10px;padding:9px 13px;margin:10px 0;font-size:.88rem;font-weight:600}
+.strip.info{background:var(--info-bg);color:var(--info)} .strip.ok{background:var(--ok-bg);color:var(--ok)}
+.strip.warn{background:var(--warn-bg);color:var(--warn)} .strip.err{background:var(--err-bg);color:var(--err)}
+.job{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:14px}
+.bar{height:9px;border-radius:99px;background:var(--line);overflow:hidden;margin:8px 0}
+.bar>i{display:block;height:100%;width:0;background:var(--brand);transition:width .25s}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:12px 0}
+.stat{border:1px solid var(--line);border-radius:12px;padding:10px}
+.stat .l{font-size:.68rem;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);font-weight:700}
+.stat .n{font-size:1.25rem;font-weight:800}
+.stat .s{font-size:.74rem;color:var(--muted)}
+table{border-collapse:collapse;width:100%;font-size:.86rem}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+th{font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+video{width:100%;max-height:480px;background:#000;border-radius:12px;margin-top:8px}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px;overflow:auto;max-height:280px;font-size:.78rem}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:12px}
+.muted{color:var(--muted)} .hint{font-size:.78rem;color:var(--muted);margin:4px 0}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎬 VideoForge Studio <small id="ver"></small></h1>
+  <div class="badges" id="badges"></div>
+</header>
+
+<main>
+  <aside class="sticky">
+    <div class="card">
+      <h2>Library</h2>
+      <div class="drop" id="drop">Drop videos here or <b>click to choose</b><br><small>mp4 · mov · mkv · webm · avi · m4v · ts</small></div>
+      <input type="file" id="pick" accept=".mp4,.mov,.mkv,.webm,.avi,.m4v,.ts" multiple hidden>
+      <div id="uploads"></div>
+      <div class="files" id="files"></div>
+      <p class="hint">Click a file to make it the <b>active source</b>. Everything stays on this machine.</p>
+    </div>
+  </aside>
+
+  <div>
+    <nav class="tabs" id="tabs"></nav>
+
+    <!-- ========== ENCODE ========== -->
+    <section class="pane card" id="pane-encode">
+      <h2>Encode</h2>
+      <div id="srcline" class="strip info">Upload a video to begin.</div>
+      <div class="seg" id="modeSeg">
+        <label data-m="crf"><input type="radio" name="mode" value="crf"><b>Best quality at CRF</b><small>You pick the quality level</small></label>
+        <label data-m="auto"><input type="radio" name="mode" value="auto"><b>Auto-CRF (VMAF target)</b><small>App finds the smallest file at your quality</small></label>
+        <label data-m="target"><input type="radio" name="mode" value="target"><b>Exact target size</b><small>Two-pass, verified &amp; auto-corrected</small></label>
+      </div>
+      <div class="strip info" id="profDesc"></div>
+      <div class="grid">
+        <label class="f" data-for="crf auto">Profile<select id="profile"></select></label>
+        <label class="f">Codec<select id="codec"></select></label>
+        <label class="f" data-for="crf auto">CRF <span class="v" id="crfV"></span><input type="range" id="crf" min="14" max="45"></label>
+        <label class="f" data-for="auto">Target VMAF <span class="v" id="vmafV"></span><input type="range" id="vmaf" min="80" max="98" value="93"></label>
+        <label class="f">Preset<select id="preset"></select></label>
+        <label class="f" data-for="target">Target size (MiB)<input type="number" id="tsize" min="1" max="20000" step="1" value="25"></label>
+        <label class="f" data-for="target">Audio bitrate<select id="akbps"></select></label>
+        <label class="f" data-for="target">Safety margin <span class="v" id="marginV"></span><input type="range" id="margin" min="1" max="15" value="3"></label>
+        <label class="f" data-for="crf auto">Content tuning<select id="tune"></select></label>
+        <label class="f">Resolution<select id="scale"></select></label>
+      </div>
+      <p class="hint hidden" id="autoHint">Before the full encode the app test-encodes a ~10 s clip from the middle at several CRFs and picks the highest CRF that still reaches the VMAF target. Without libvmaf it uses a less accurate SSIM-based proxy.</p>
+      <div class="strip warn hidden" id="tenbitWarn">10-bit output: best compression, but some browsers/TVs/phones can't play 10-bit HEVC/AV1 smoothly (the preview below may stay blank). Tick “Max device compatibility” for universal playback.</div>
+
+      <details open><summary>Enhancements &amp; engine</summary>
+        <div class="checks" style="margin-top:10px">
+          <label><input type="checkbox" id="denoise"> Denoise</label>
+          <label><input type="checkbox" id="deblock"> Deblock</label>
+          <label><input type="checkbox" id="sharpen"> Sharpen</label>
+          <label><input type="checkbox" id="color"> Color boost</label>
+          <label><input type="checkbox" id="hdr_sdr"> HDR → SDR (HDR sources only)</label>
+          <label><input type="checkbox" id="interp"> Frame interpolation → 60 fps</label>
+          <label><input type="checkbox" id="grain_removal"> Grain management</label>
+          <label><input type="checkbox" id="deband"> Perceptual debanding</label>
+          <label><input type="checkbox" id="strict_vbv"> Strict streaming (CDN-safe VBV)</label>
+          <label data-for="crf auto"><input type="checkbox" id="cap_peak_bitrate"> Cap peak bitrate</label>
+          <label><input type="checkbox" id="eight_bit"> 🔌 Max device compatibility (8-bit)</label>
+          <label><input type="checkbox" id="compute_metrics" checked> Measure PSNR/SSIM/VMAF afterwards</label>
+        </div>
+      </details>
+      <details data-for="crf auto"><summary>Watermark / logo</summary>
+        <div class="grid" style="margin-top:10px">
+          <label class="f">Image<select id="logo"><option value="">None</option></select></label>
+          <label class="f">Position<select id="logoPos"></select></label>
+          <label class="f">Scale <span class="v" id="logoScaleV"></span><input type="range" id="logoScale" min="5" max="35" value="14"></label>
+        </div>
+        <div class="row"><button class="ghost" id="logoBtn">Upload image…</button><input type="file" id="logoPick" accept=".png,.jpg,.jpeg,.webp" hidden></div>
+      </details>
+      <div class="row"><button class="primary" id="encodeBtn" disabled>✨ Encode</button></div>
+      <div id="encodeOut"></div>
+    </section>
+
+    <!-- ========== BATCH ========== -->
+    <section class="pane card" id="pane-batch">
+      <h2>Batch</h2>
+      <p class="hint">Applies the settings from the <b>Encode</b> tab to every checked file, then bundles the results into a ZIP.</p>
+      <div id="batchList"></div>
+      <div class="row"><button class="primary" id="batchBtn">🚀 Run batch</button></div>
+      <div id="batchOut"></div>
+    </section>
+
+    <!-- ========== QUALITY ========== -->
+    <section class="pane card" id="pane-quality">
+      <h2>Quality metrics</h2>
+      <div class="grid">
+        <label class="f">Reference (original)<select id="qRef"></select></label>
+        <label class="f">Distorted (encoded)<select id="qDist"></select></label>
+      </div>
+      <div class="checks" style="margin-top:10px"><label><input type="checkbox" id="qFull"> Full duration (default: first 60 s)</label></div>
+      <div class="row"><button class="primary" id="qBtn">Calculate PSNR / SSIM / VMAF</button></div>
+      <div id="qOut"></div>
+    </section>
+
+    <!-- ========== SWEEP ========== -->
+    <section class="pane card" id="pane-sweep">
+      <h2>CRF sweep</h2>
+      <p class="hint">Encodes a sample at a range of CRFs and finds the “knee” where extra bitrate stops buying quality. Uses the active source.</p>
+      <div class="grid">
+        <label class="f">Codec<select id="swCodec"></select></label>
+        <label class="f">Profile<select id="swProfile"></select></label>
+        <label class="f">CRF start<input type="number" id="swStart" min="14" max="49" value="22"></label>
+        <label class="f">CRF end<input type="number" id="swEnd" min="15" max="51" value="38"></label>
+        <label class="f">Step<input type="number" id="swStep" min="1" max="10" value="4"></label>
+        <label class="f">Sample<select id="swSample"><option>30</option><option selected>60</option><option>120</option><option value="full">Full</option></select></label>
+      </div>
+      <div class="row"><button class="primary" id="swBtn">🚀 Run sweep</button></div>
+      <div id="swOut"></div>
+    </section>
+
+    <!-- ========== ABR ========== -->
+    <section class="pane card" id="pane-abr">
+      <h2>Adaptive bitrate (HLS / DASH)</h2>
+      <div class="grid">
+        <label class="f">Format<select id="abrFmt"><option value="hls">HLS</option><option value="dash">DASH</option><option value="both">Both</option></select></label>
+        <label class="f">Audio bitrate<select id="abrAudio"></select></label>
+        <label class="f">Ladder bitrates<select id="abrPer"><option value="none">Default ladder</option><option value="fast">Content-adaptive (fast heuristic)</option><option value="measured">Content-adaptive (measured, VMAF-targeted)</option></select></label>
+        <label class="f abrM hidden">Target VMAF <span class="v" id="abrVmafV"></span><input type="range" id="abrVmaf" min="80" max="98" value="93"></label>
+        <label class="f abrM hidden">Probe length (s) <span class="v" id="abrSampV"></span><input type="range" id="abrSamp" min="4" max="20" value="8"></label>
+      </div>
+      <p class="hint">Rungs are H.264 8-bit SDR with aligned 4-second segments. Uses the active source.</p>
+      <div class="row"><button class="primary" id="abrBtn">Generate package</button></div>
+      <div id="abrOut"></div>
+    </section>
+
+    <!-- ========== QC ========== -->
+    <section class="pane card" id="pane-qc">
+      <h2>File-based QC</h2>
+      <div class="grid">
+        <label class="f">Delivery spec<select id="qcSpec"></select></label>
+        <label class="f">Scan depth<select id="qcDepth"><option value="">Quick (first 60 s)</option><option value="1">Full file</option></select></label>
+      </div>
+      <div class="row"><button class="primary" id="qcBtn">🔎 Run QC on active source</button></div>
+      <div id="qcOut"></div>
+    </section>
+
+    <!-- ========== JOBS ========== -->
+    <section class="pane card" id="pane-jobs">
+      <h2>Jobs</h2>
+      <div id="jobList"></div>
+      <div id="jobDetail"></div>
+      <h2 style="margin-top:22px">History (sessions.csv)</h2>
+      <div id="history"></div>
+    </section>
+
+    <!-- ========== SYSTEM ========== -->
+    <section class="pane card" id="pane-system">
+      <h2>System</h2>
+      <div id="sysOut"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+"use strict";
+/* ---------- helpers ---------- */
+const $ = (s, r=document) => r.querySelector(s);
+const $$ = (s, r=document) => Array.from(r.querySelectorAll(s));
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtMB = n => (n == null ? "—" : Number(n).toFixed(2) + " MB");
+const fmtDur = s => { s = Math.round(s || 0); const m = Math.floor(s/60); return m ? `${m}m ${s%60}s` : `${s}s`; };
+async function api(path, opts = {}) {
+  const r = await fetch(path, {...opts, headers: {"X-VideoForge": "1", ...(opts.headers || {})}});
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(j.error || r.statusText || ("HTTP " + r.status));
+  return j;
+}
+const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+function download(name, text, type) {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], {type})); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* ---------- state ---------- */
+const S = {info: null, files: [], active: null, lastOutput: null, pollers: {}};
+
+/* ---------- tabs ---------- */
+const TABS = [["encode","🛠️ Encode"],["batch","📦 Batch"],["quality","📊 Quality"],["sweep","📈 CRF sweep"],["abr","📡 ABR"],["qc","✅ QC"],["jobs","🪵 Jobs"],["system","⚙️ System"]];
+function buildTabs() {
+  const nav = $("#tabs");
+  nav.innerHTML = TABS.map(([id, label]) => `<button data-t="${id}">${label}</button>`).join("");
+  nav.addEventListener("click", e => { const b = e.target.closest("button"); if (b) showTab(b.dataset.t); });
+}
+function showTab(id) {
+  $$("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === id));
+  $$("section.pane").forEach(p => p.classList.toggle("on", p.id === "pane-" + id));
+  if (id === "jobs") refreshJobs();
+  if (id === "batch") renderBatchList();
+  if (id === "system") renderSystem();
+}
+
+/* ---------- library ---------- */
+function videoFiles() { return S.files.filter(f => f.kind === "video" || f.kind === "output"); }
+function activeFile() { return S.files.find(f => f.id === S.active) || null; }
+function metaLine(f) {
+  const m = f.meta; if (!m) return `${f.size_mb} MB`;
+  return `${m.width}×${m.height} · ${(m.vcodec || "").toUpperCase()}${m.bit_depth > 8 ? " " + m.bit_depth + "-bit" : ""} · ${fmtDur(m.duration)} · ${f.size_mb.toFixed ? f.size_mb.toFixed(1) : f.size_mb} MB`;
+}
+async function loadFiles() {
+  S.files = (await api("/api/files")).files;
+  if (!activeFile()) { const v = videoFiles(); S.active = v.length ? v[v.length - 1].id : null; const fresh = S.files.find(f => f.kind === "video"); if (fresh) S.active = fresh.id; }
+  renderFiles();
+}
+function renderFiles() {
+  const box = $("#files");
+  const list = S.files;
+  box.innerHTML = list.length ? list.map(f => `
+    <div class="file ${f.id === S.active ? "active" : ""}" data-id="${esc(f.id)}">
+      <div><div class="nm"><span class="tag">${esc(f.kind)}</span>${esc(f.name)}</div><div class="mt">${esc(f.kind === "image" ? f.size_mb + " MB" : metaLine(f))}</div></div>
+      <button class="x" title="Remove" data-del="${esc(f.id)}">✕</button>
+    </div>`).join("") : `<div class="muted">No files yet.</div>`;
+  const logoSel = $("#logo"), cur = logoSel.value;
+  logoSel.innerHTML = `<option value="">None</option>` + S.files.filter(f => f.kind === "image").map(f => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("");
+  logoSel.value = S.files.some(f => f.id === cur) ? cur : "";
+  const opts = videoFiles().map(f => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join("");
+  ["qRef", "qDist"].forEach(id => { const el = $("#" + id), c = el.value; el.innerHTML = opts; if (c) el.value = c; });
+  if (!$("#qRef").value && videoFiles().length) $("#qRef").value = (S.files.find(f => f.kind === "video") || videoFiles()[0]).id;
+  if (S.lastOutput && S.files.some(f => f.id === S.lastOutput)) $("#qDist").value = S.lastOutput;
+  const a = activeFile();
+  $("#srcline").className = "strip " + (a ? "ok" : "info");
+  $("#srcline").innerHTML = a ? `Active source: <b>${esc(a.name)}</b> — ${esc(metaLine(a))}` : "Upload a video to begin.";
+  $("#encodeBtn").disabled = !a;
+}
+$("#files").addEventListener("click", async e => {
+  const del = e.target.closest("[data-del]");
+  if (del) { e.stopPropagation(); try { await post(`/api/files/${del.dataset.del}/delete`); } catch (err) {} await loadFiles(); return; }
+  const row = e.target.closest(".file"); if (row) { S.active = row.dataset.id; renderFiles(); }
+});
+
+/* ---------- upload ---------- */
+function uploadFile(file, kind, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", `/api/upload?name=${encodeURIComponent(file.name)}&kind=${kind}`);
+    x.setRequestHeader("X-VideoForge", "1");
+    x.upload.onprogress = ev => { if (ev.lengthComputable && onProgress) onProgress(ev.loaded / ev.total); };
+    x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText); } catch (e) {} x.status < 300 ? resolve(j) : reject(new Error(j.error || ("HTTP " + x.status))); };
+    x.onerror = () => reject(new Error("Network error"));
+    x.send(file);
+  });
+}
+async function handleFiles(fileList, kind = "video") {
+  const box = $("#uploads");
+  for (const f of Array.from(fileList)) {
+    const row = document.createElement("div"); row.className = "strip info"; row.textContent = `Uploading ${f.name}…`; box.appendChild(row);
+    try {
+      if (f.size > S.info.max_upload_mb * 1048576) throw new Error(`larger than the ${S.info.max_upload_mb} MB limit (raise it with --max-upload-mb)`);
+      const item = await uploadFile(f, kind, p => row.textContent = `Uploading ${f.name}… ${Math.round(p * 100)}%`);
+      row.className = "strip ok"; row.textContent = `✔ ${f.name}`;
+      if (kind === "video") S.active = item.id;
+    } catch (err) { row.className = "strip err"; row.textContent = `✖ ${f.name}: ${err.message}`; }
+    setTimeout(() => row.remove(), 6000);
+  }
+  await loadFiles();
+}
+const drop = $("#drop"), pick = $("#pick");
+drop.addEventListener("click", () => pick.click());
+pick.addEventListener("change", () => { handleFiles(pick.files); pick.value = ""; });
+["dragover", "dragenter"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => handleFiles(e.dataTransfer.files));
+$("#logoBtn").addEventListener("click", () => $("#logoPick").click());
+$("#logoPick").addEventListener("change", async e => { await handleFiles(e.target.files, "image"); e.target.value = ""; const imgs = S.files.filter(f => f.kind === "image"); if (imgs.length) $("#logo").value = imgs[0].id; });
+
+/* ---------- encode form ---------- */
+const CODEC_KEY = {"AVC (H.264)": "h264", "HEVC (H.265)": "hevc", "AV1": "av1"};
+function mode() { return ($("input[name=mode]:checked") || {}).value || "crf"; }
+function profileObj() { return S.info.profiles.find(p => p.name === $("#profile").value); }
+function setPresetOptions() {
+  const m = mode(), codec = $("#codec").value;
+  const list = (m !== "target" && codec === "AV1") ? S.info.presets.av1 : S.info.presets.x26x;
+  const cur = $("#preset").value;
+  $("#preset").innerHTML = list.map(p => `<option>${esc(p)}</option>`).join("");
+  $("#preset").value = list.includes(cur) ? cur : (m === "target" ? "medium" : list[0]);
+}
+function applyDefaults() {            // re-apply the profile's CRF/preset whenever codec or profile changes
+  if (mode() === "target") { setPresetOptions(); return; }
+  const d = profileObj().defaults[$("#codec").value];
+  $("#crf").value = d.crf; setPresetOptions(); $("#preset").value = d.preset;
+  syncLabels();
+}
+function syncLabels() {
+  $("#crfV").textContent = $("#crf").value; $("#vmafV").textContent = $("#vmaf").value;
+  $("#marginV").textContent = $("#margin").value + "%"; $("#logoScaleV").textContent = $("#logoScale").value + "%";
+  $("#abrVmafV").textContent = $("#abrVmaf").value; $("#abrSampV").textContent = $("#abrSamp").value;
+  const m = mode();
+  const p = profileObj();
+  $("#profDesc").textContent = m === "target" ? S.info.target_profile_desc : (p ? p.desc : "");
+  $("#autoHint").classList.toggle("hidden", m !== "auto");
+  $("#crf").disabled = m === "auto";
+  const tenbit = ["HEVC (H.265)", "AV1"].includes($("#codec").value) && !$("#eight_bit").checked;
+  $("#tenbitWarn").classList.toggle("hidden", !tenbit);
+}
+function syncMode() {
+  const m = mode();
+  $$("#modeSeg label").forEach(l => l.classList.toggle("on", l.dataset.m === m));
+  $$("#pane-encode [data-for]").forEach(el => el.classList.toggle("hidden", !el.dataset.for.split(" ").includes(m)));
+  applyDefaults(); syncLabels();
+}
+function collectOptions() {
+  const o = {mode: mode(), codec: $("#codec").value, preset: $("#preset").value, scale_to: $("#scale").value};
+  if (o.mode === "target") { o.target_mb = +$("#tsize").value; o.audio_kbps = +$("#akbps").value; o.safety_margin_pct = +$("#margin").value; }
+  else { o.profile = $("#profile").value; o.crf = +$("#crf").value; o.content_tune = $("#tune").value; if (o.mode === "auto") o.target_vmaf = +$("#vmaf").value; }
+  ["denoise","deblock","sharpen","color","hdr_sdr","interp","grain_removal","deband","strict_vbv","cap_peak_bitrate","eight_bit","compute_metrics"].forEach(k => o[k] = $("#" + k).checked);
+  o.logo_pos = $("#logoPos").value; o.logo_scale = +$("#logoScale").value;
+  return o;
+}
+function fillSelect(el, items, sel) { el.innerHTML = items.map(v => `<option${v === sel ? " selected" : ""}>${esc(v)}</option>`).join(""); }
+
+function initForm() {
+  const I = S.info;
+  fillSelect($("#profile"), I.profiles.map(p => p.name), "⚖️ Balanced");
+  fillSelect($("#codec"), I.codecs, "AVC (H.264)");
+  fillSelect($("#tune"), I.content_tunes); fillSelect($("#scale"), I.scales); fillSelect($("#logoPos"), I.logo_pos);
+  $("#akbps").innerHTML = I.audio_kbps.map(v => `<option${v === 128 ? " selected" : ""}>${v}</option>`).join("");
+  $("#abrAudio").innerHTML = $("#akbps").innerHTML;
+  fillSelect($("#swCodec"), I.codecs, "AVC (H.264)"); fillSelect($("#swProfile"), I.profiles.map(p => p.name), "⚖️ Balanced");
+  fillSelect($("#qcSpec"), I.qc_specs);
+  $("input[name=mode][value=crf]").checked = true;
+  $("#profile").value = "⚖️ Balanced"; $("#codec").value = I.profiles.find(p => p.name === "⚖️ Balanced").default_codec;
+  syncMode();
+  $("#modeSeg").addEventListener("change", syncMode);
+  $("#profile").addEventListener("change", () => { applyDefaults(); });
+  $("#codec").addEventListener("change", () => { applyDefaults(); });
+  $$("#pane-encode input[type=range], #pane-encode input[type=checkbox], #abrVmaf, #abrSamp").forEach(el => el.addEventListener("input", syncLabels));
+  $("#abrPer").addEventListener("change", () => $$(".abrM").forEach(el => el.classList.toggle("hidden", $("#abrPer").value !== "measured")));
+}
+
+/* ---------- jobs ---------- */
+const RENDER = {};
+function jobCard(container, job) {
+  container.innerHTML = `<div class="job" data-job="${esc(job.id)}">
+    <div class="row" style="margin:0"><b>${esc(job.title)}</b><span class="muted" data-st></span><button class="ghost" data-cancel style="margin-left:auto">Cancel</button></div>
+    <div class="bar"><i></i></div><div class="muted" data-msg></div><div data-res></div></div>`;
+  const root = container.firstElementChild;
+  $("[data-cancel]", root).addEventListener("click", async () => { try { await post(`/api/jobs/${job.id}/cancel`); } catch (e) {} });
+  return root;
+}
+function track(jobId, container, onDone) {
+  let root = container.querySelector(`[data-job="${jobId}"]`);
+  const tick = async () => {
+    let j;
+    try { j = await api(`/api/jobs/${jobId}`); } catch (e) { if (root) root.querySelector("[data-msg]").textContent = e.message; return; }
+    if (!root || !root.isConnected) root = container.querySelector(`[data-job="${jobId}"]`);
+    if (!root) return;
+    root.querySelector("i").style.width = Math.round(j.progress * 100) + "%";
+    root.querySelector("[data-st]").textContent = `· ${j.state}`;
+    root.querySelector("[data-msg]").textContent = j.message || "";
+    const finished = ["done", "error", "cancelled"].includes(j.state);
+    root.querySelector("[data-cancel]").classList.toggle("hidden", finished);
+    if (!finished) { S.pollers[jobId] = setTimeout(tick, 600); return; }
+    delete S.pollers[jobId];
+    const res = root.querySelector("[data-res]");
+    if (j.state === "done") { (RENDER[j.type] || (() => {}))(j.result, res, j); if (onDone) onDone(j); }
+    else if (j.state === "error") { res.innerHTML = `<div class="strip err">✖ ${esc(j.error)}</div>` + (j.tail ? `<pre>${esc(j.tail)}</pre>` : ""); }
+    else { res.innerHTML = `<div class="strip warn">Cancelled.</div>`; }
+    refreshJobs();
+  };
+  tick();
+}
+async function start(type, body, container, btn, onDone) {
+  btn.disabled = true;
+  try {
+    const job = await post("/api/jobs", {type, ...body});
+    const root = jobCard(container, job); void root;
+    track(job.id, container, onDone);
+  } catch (e) { container.innerHTML = `<div class="strip err">✖ ${esc(e.message)}</div>`; }
+  finally { setTimeout(() => btn.disabled = !activeFile() && btn.id === "encodeBtn", 400); }
+}
+
+/* ---------- renderers ---------- */
+function stat(l, n, s = "") { return `<div class="stat"><div class="l">${esc(l)}</div><div class="n">${esc(n)}</div><div class="s">${esc(s)}</div></div>`; }
+function metricsHtml(m) {
+  if (!m || !Object.keys(m).length) return "";
+  const v = m.VMAF ?? m.VMAF_proxy;
+  return `<div class="stats">` +
+    (v != null ? stat("VMAF", Number(v).toFixed(2), m.VMAF != null ? "true VMAF" : "estimated from SSIM") : "") +
+    (m.VMAF_harmonic != null ? stat("VMAF (harmonic)", m.VMAF_harmonic.toFixed(2), "penalises dips") : "") +
+    (m.SSIM != null ? stat("SSIM", m.SSIM.toFixed(4), "0.98+ excellent") : "") +
+    (m.PSNR != null ? stat("PSNR", m.PSNR.toFixed(2) + " dB", "40+ good") : "") + `</div>`;
+}
+RENDER.encode = (r, el) => {
+  S.lastOutput = r.output_id;
+  const a = r.source_meta, b = r.output_meta;
+  let h = `<div class="strip ok">✔ Done — ${fmtMB(r.size_mb)} · saved ${r.saved_pct.toFixed(1)}% · ${esc(r.encoder)}</div>`;
+  if (r.warning) h += `<div class="strip warn">${esc(r.warning)}</div>`;
+  if (r.target) h += `<div class="strip ${r.target.met_target ? "info" : "warn"}">🎯 ${r.target.actual_mb} MiB vs ${r.target.target_mb} MiB target — ${r.target.met_target ? "met" : "NOT met"} after ${r.target.attempts} attempt(s)${r.target.met_target ? "" : ". Lower the audio bitrate or raise the target."}</div>`;
+  if (r.auto_crf) h += `<div class="strip info">Auto-CRF chose CRF ${r.auto_crf.crf}${r.auto_crf.vmaf != null ? ` (sample VMAF ${r.auto_crf.vmaf})` : ""}${r.auto_crf.met_target ? "" : " — target not reachable in range; best quality used"}.</div>`;
+  h += `<div class="stats">${stat("Output", fmtMB(r.size_mb), `source ${fmtMB(r.source_mb)}`)}${stat("Saved", r.saved_pct.toFixed(1) + "%")}${r.crf != null ? stat("CRF", r.crf, r.preset) : ""}${stat("Pixel format", r.pix_fmt || "—", r.bit_depth + "-bit")}</div>`;
+  h += metricsHtml(r.metrics);
+  h += `<table><tr><th></th><th>Input</th><th>Output</th></tr>
+    <tr><td>Resolution</td><td>${a.width}×${a.height}</td><td>${b.width}×${b.height}</td></tr>
+    <tr><td>Codec</td><td>${esc(a.vcodec.toUpperCase())}</td><td>${esc(b.vcodec.toUpperCase())}</td></tr>
+    <tr><td>Bitrate</td><td>${Math.round(a.bitrate_kbps)} kbps</td><td>${Math.round(b.bitrate_kbps)} kbps</td></tr>
+    <tr><td>FPS</td><td>${a.fps.toFixed(2)}</td><td>${b.fps.toFixed(2)}</td></tr>
+    <tr><td>Duration</td><td>${a.duration.toFixed(1)} s</td><td>${b.duration.toFixed(1)} s</td></tr></table>`;
+  h += `<video controls preload="metadata" src="${esc(r.url)}"></video>`;
+  h += `<div class="row"><a class="btn" href="${esc(r.download_url)}">⬇ Download</a><button class="ghost" data-use>Use as active source</button><button class="ghost" data-log>View FFmpeg log</button></div><pre class="hidden" data-logbox></pre>`;
+  el.innerHTML = h;
+  $("[data-use]", el).addEventListener("click", () => { S.active = r.output_id; renderFiles(); });
+  $("[data-log]", el).addEventListener("click", async () => { const box = $("[data-logbox]", el); box.classList.remove("hidden"); box.textContent = await (await fetch("/api/log/" + encodeURIComponent(r.log))).text(); });
+  loadFiles();
+};
+RENDER.batch = (r, el) => {
+  el.innerHTML = `<table><tr><th>File</th><th>Size</th><th>Saved</th><th>Encoder</th><th>Status</th><th></th></tr>` +
+    r.rows.map(x => `<tr><td>${esc(x.file)}</td><td>${x.size_mb == null ? "—" : fmtMB(x.size_mb)}</td><td>${x.saved_pct == null ? "—" : x.saved_pct.toFixed(1) + "%"}</td><td>${esc(x.encoder)}</td><td>${esc(x.status)}</td><td>${x.url ? `<a href="${esc(x.url)}">⬇</a>` : ""}</td></tr>`).join("") + `</table>` +
+    (r.zip_url ? `<div class="row"><a class="btn" href="${esc(r.zip_url)}">⬇ Download all (ZIP)</a></div>` : "");
+};
+RENDER.metrics = (r, el) => {
+  el.innerHTML = `<div class="muted">Window: ${esc(r.window)}</div>` + metricsHtml(r.metrics) + (r.true_vmaf ? "" : `<div class="strip warn">libvmaf isn’t in this FFmpeg build — VMAF is estimated from SSIM.</div>`);
+};
+RENDER.sweep = (r, el) => {
+  const rows = r.rows, f = (v, n = 2) => v == null ? "—" : Number(v).toFixed(n);
+  let h = r.knee_crf != null ? `<div class="strip ok">🦵 Best value-for-size CRF ≈ <b>${r.knee_crf}</b> — ${fmtMB(rows[r.knee_index].size_mb)} at VMAF ${f(rows[r.knee_index].vmaf, 1)}${rows[r.knee_index].true_vmaf ? "" : " (proxy)"}</div>` : "";
+  h += sweepSvg(rows, r.knee_index);
+  h += `<table><tr><th>CRF</th><th>Size</th><th>kbps</th><th>PSNR</th><th>SSIM</th><th>VMAF</th></tr>` +
+    rows.map((x, i) => `<tr${i === r.knee_index ? ' style="font-weight:800"' : ""}><td>${x.crf}</td><td>${fmtMB(x.size_mb)}</td><td>${x.bitrate_kbps}</td><td>${f(x.psnr)}</td><td>${f(x.ssim, 4)}</td><td>${f(x.vmaf, 1)}</td></tr>`).join("") + `</table>`;
+  h += `<div class="row"><button class="ghost" data-csv>⬇ Download CSV</button></div>`;
+  el.innerHTML = h;
+  $("[data-csv]", el).addEventListener("click", () => download("crf_sweep.csv", "crf,size_mb,bitrate_kbps,psnr,ssim,vmaf\n" + rows.map(x => [x.crf, x.size_mb, x.bitrate_kbps, x.psnr ?? "", x.ssim ?? "", x.vmaf ?? ""].join(",")).join("\n"), "text/csv"));
+};
+function sweepSvg(rows, knee) {
+  const pts = rows.filter(r => r.vmaf != null); if (pts.length < 2) return "";
+  const W = 640, H = 240, P = 36;
+  const xs = pts.map(p => p.size_mb), ys = pts.map(p => p.vmaf);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const X = v => P + (x1 === x0 ? .5 : (v - x0) / (x1 - x0)) * (W - 2 * P), Y = v => H - P - (y1 === y0 ? .5 : (v - y0) / (y1 - y0)) * (H - 2 * P);
+  const path = pts.map((p, i) => `${i ? "L" : "M"}${X(p.size_mb).toFixed(1)},${Y(p.vmaf).toFixed(1)}`).join(" ");
+  const dots = pts.map(p => { const k = rows[knee] && rows[knee].crf === p.crf; return `<circle cx="${X(p.size_mb)}" cy="${Y(p.vmaf)}" r="${k ? 7 : 4}" fill="${k ? "#059669" : "#2563eb"}"/><text x="${X(p.size_mb)}" y="${Y(p.vmaf) - 10}" font-size="11" text-anchor="middle" fill="currentColor">CRF ${p.crf}</text>`; }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;color:var(--ink)"><rect x="0" y="0" width="${W}" height="${H}" fill="none"/><path d="${path}" fill="none" stroke="#2563eb" stroke-width="2"/>${dots}
+    <text x="${W / 2}" y="${H - 6}" font-size="11" text-anchor="middle" fill="currentColor">file size (MB) →</text><text x="12" y="${H / 2}" font-size="11" transform="rotate(-90 12 ${H / 2})" text-anchor="middle" fill="currentColor">VMAF →</text></svg>`;
+}
+RENDER.qc = (r, el) => {
+  const cls = {FAIL: "err", WARNING: "warn", PASS: "ok"}[r.verdict], icon = {pass: "✅", warn: "⚠️", fail: "❌"};
+  el.innerHTML = `<div class="strip ${cls}">${{FAIL: "❌ FAIL", WARNING: "⚠️ WARNING", PASS: "✅ PASS"}[r.verdict]} — ${r.n_fail} fail · ${r.n_warn} warn · ${r.n_pass} pass (${esc(r.spec)})</div>
+    <table><tr><th>Category</th><th>Check</th><th></th><th>Detail</th></tr>${r.checks.map(c => `<tr><td>${esc(c.category)}</td><td>${esc(c.check)}</td><td>${icon[c.status]}</td><td>${esc(c.detail)}</td></tr>`).join("")}</table>
+    <div class="row"><button class="ghost" data-json>⬇ Download JSON report</button></div>`;
+  $("[data-json]", el).addEventListener("click", () => download("qc_report.json", JSON.stringify(r, null, 2), "application/json"));
+};
+RENDER.abr = (r, el) => {
+  el.innerHTML = `<div class="strip ok">✔ ABR package ready${r.per_title !== "none" ? " with content-adaptive bitrates" : ""} — ${r.files.length} files</div>` +
+    (r.errors.length ? `<div class="strip warn">${r.errors.map(esc).join("<br>")}</div>` : "") +
+    `<table><tr><th>Rung</th><th>Bitrate</th></tr>${r.ladder.map(l => `<tr><td>${l.w}×${l.h}</td><td>${l.bitrate_kbps} kbps</td></tr>`).join("")}</table>` +
+    Object.entries(r.manifests).map(([n, t]) => `<details><summary>${esc(n)}</summary><pre>${esc(t)}</pre></details>`).join("") +
+    `<div class="row"><a class="btn" href="${esc(r.zip_url)}">⬇ Download package (ZIP)</a></div>`;
+};
+
+/* ---------- tab actions ---------- */
+$("#encodeBtn").addEventListener("click", () => {
+  const a = activeFile(); if (!a) return;
+  const body = {file_id: a.id, options: collectOptions()}; if ($("#logo").value && mode() !== "target") body.logo_id = $("#logo").value;
+  start("encode", body, $("#encodeOut"), $("#encodeBtn"));
+});
+function renderBatchList() {
+  const vids = S.files.filter(f => f.kind === "video");
+  $("#batchList").innerHTML = vids.length ? vids.map(f => `<label style="display:flex;gap:8px;margin:6px 0"><input type="checkbox" class="bchk" value="${esc(f.id)}" checked> ${esc(f.name)} <span class="muted">${esc(metaLine(f))}</span></label>`).join("") : `<div class="muted">Upload files first.</div>`;
+}
+$("#batchBtn").addEventListener("click", () => {
+  const ids = $$(".bchk:checked").map(c => c.value); if (!ids.length) { $("#batchOut").innerHTML = `<div class="strip err">Select at least one file.</div>`; return; }
+  const o = collectOptions(); o.compute_metrics = false;
+  start("batch", {file_ids: ids, options: o}, $("#batchOut"), $("#batchBtn"));
+});
+$("#qBtn").addEventListener("click", () => start("metrics", {ref_id: $("#qRef").value, dist_id: $("#qDist").value, full: $("#qFull").checked}, $("#qOut"), $("#qBtn")));
+$("#swBtn").addEventListener("click", () => { const a = activeFile(); if (!a) return;
+  start("sweep", {file_id: a.id, codec: $("#swCodec").value, profile: $("#swProfile").value, start: +$("#swStart").value, end: +$("#swEnd").value, step: +$("#swStep").value, sample: $("#swSample").value}, $("#swOut"), $("#swBtn")); });
+$("#abrBtn").addEventListener("click", () => { const a = activeFile(); if (!a) return;
+  start("abr", {file_id: a.id, format: $("#abrFmt").value, audio_kbps: +$("#abrAudio").value, per_title: $("#abrPer").value, target_vmaf: +$("#abrVmaf").value, sample_sec: +$("#abrSamp").value}, $("#abrOut"), $("#abrBtn")); });
+$("#qcBtn").addEventListener("click", () => { const a = activeFile(); if (!a) return;
+  start("qc", {file_id: a.id, spec: $("#qcSpec").value, full: !!$("#qcDepth").value}, $("#qcOut"), $("#qcBtn")); });
+
+/* ---------- jobs / history / system ---------- */
+async function refreshJobs() {
+  const pane = $("#pane-jobs"); if (!pane.classList.contains("on")) return;
+  try {
+    const jobs = (await api("/api/jobs")).jobs;
+    $("#jobList").innerHTML = jobs.length ? `<table><tr><th>Job</th><th>State</th><th>Progress</th><th>Started</th><th></th></tr>` + jobs.map(j =>
+      `<tr><td>${esc(j.title)}</td><td>${esc(j.state)}</td><td>${Math.round(j.progress * 100)}%</td><td>${j.started ? new Date(j.started * 1000).toLocaleTimeString() : "—"}</td><td><button class="ghost" data-open="${esc(j.id)}">Open</button> ${["queued","running"].includes(j.state) ? `<button class="ghost" data-cx="${esc(j.id)}">Cancel</button>` : ""}</td></tr>`).join("") + `</table>` : `<div class="muted">No jobs yet.</div>`;
+    const rows = (await api("/api/history")).rows;
+    $("#history").innerHTML = rows.length ? `<table><tr><th>Time</th><th>Source</th><th>Mode</th><th>Codec</th><th>Out MB</th><th>Saved</th><th>VMAF</th></tr>` + rows.slice(0, 50).map(r =>
+      `<tr><td>${esc(r.timestamp)}</td><td>${esc(r.source)}</td><td>${esc(r.mode)}</td><td>${esc(r.codec)}</td><td>${esc(r.output_mb)}</td><td>${esc(r.saved_pct)}%</td><td>${esc(r.VMAF || r.VMAF_proxy || "—")}</td></tr>`).join("") + `</table>` : `<div class="muted">No encodes logged yet.</div>`;
+    if (jobs.some(j => ["queued", "running"].includes(j.state))) setTimeout(refreshJobs, 1500);
+  } catch (e) {}
+}
+$("#jobList").addEventListener("click", async e => {
+  const o = e.target.closest("[data-open]"), c = e.target.closest("[data-cx]");
+  if (c) { try { await post(`/api/jobs/${c.dataset.cx}/cancel`); } catch (err) {} refreshJobs(); return; }
+  if (o) { const box = $("#jobDetail"); const j = await api(`/api/jobs/${o.dataset.open}`); jobCard(box, j); track(j.id, box); }
+});
+function renderSystem() {
+  const d = S.info.diagnostics;
+  $("#sysOut").innerHTML = `<div class="strip ${d.ffmpeg && d.ffprobe ? "ok" : "err"}">FFmpeg ${d.ffmpeg ? "✔" : "✖"} · ffprobe ${d.ffprobe ? "✔" : "✖"} — ${esc(d.version)}</div>
+    <table>${Object.entries(d.features).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v ? "✅" : "⚠️ not in this FFmpeg build"}</td></tr>`).join("")}</table>
+    <p class="hint">Work folder: <code>${esc(d.work_dir)}</code> · max upload ${S.info.max_upload_mb} MB · ${S.info.workers} job(s) at a time · files auto-delete after 12 h.</p>
+    <p class="hint">Everything runs on this machine. The server only accepts connections from <code>localhost</code> unless you started it with <code>--host</code>.</p>`;
+}
+
+/* ---------- boot ---------- */
+(async function boot() {
+  buildTabs();
+  try { S.info = await api("/api/info"); } catch (e) { document.body.insertAdjacentHTML("afterbegin", `<div class="strip err" style="margin:16px">${esc(e.message)}</div>`); return; }
+  $("#ver").textContent = "V" + S.info.version;
+  $("#badges").innerHTML = Object.entries(S.info.diagnostics.features).map(([k, v]) => `<span class="badge ${v ? "" : "off"}">${v ? "✅" : "⚠️"} ${esc(k)}</span>`).join("");
+  initForm();
+  await loadFiles();
+  showTab("encode");
+  window.__ready = true;
+})();
+</script>
+</body>
+</html>
+'''
+
+
+# ============================================================================
+# 5/5  COMMAND LINE
+# ============================================================================
+
+def _bar(frac: float, text: str, _state={"t": 0.0, "len": 0}) -> None:
+    now = time.time()
+    if now - _state["t"] < 0.2 and frac < 1.0:
+        return
+    _state["t"] = now
+    width = 28
+    filled = int(width * max(0.0, min(1.0, frac)))
+    line = f"\r[{'#' * filled}{'.' * (width - filled)}] {frac * 100:3.0f}%  {text[:60]}"
+    pad = max(0, _state["len"] - len(line))
+    _state["len"] = len(line)
+    sys.stderr.write(line + " " * pad)
+    sys.stderr.flush()
+
+
+def _endbar() -> None:
+    sys.stderr.write("\n")
+
+
+def _need_ffmpeg() -> None:
+    info = C.ffinfo()
+    if not (info["ffmpeg"] and info["ffprobe"]):
+        sys.exit("ERROR: ffmpeg/ffprobe not found on PATH. Install FFmpeg first (see README).")
+
+
+def _paths(items: List[str]) -> List[Path]:
+    out = []
+    for i in items:
+        p = Path(i).expanduser().resolve()
+        if not p.is_file():
+            sys.exit(f"ERROR: file not found: {i}")
+        out.append(p)
+    return out
+
+
+def cmd_serve(a: argparse.Namespace) -> int:
+    return serve(a.host, a.port, a.token, a.workers, a.max_upload_mb, a.open, a.verbose)
+
+
+def cmd_doctor(a: argparse.Namespace) -> int:
+    d = P.diagnostics()
+    print(f"VideoForge {__version__}")
+    print(f"ffmpeg : {'OK  ' + d['version'] if d['ffmpeg'] else 'MISSING'}")
+    print(f"ffprobe: {'OK' if d['ffprobe'] else 'MISSING'}")
+    for k, v in d["features"].items():
+        print(f"  [{'x' if v else ' '}] {k}")
+    print(f"work dir: {d['work_dir']}")
+    return 0 if d["ffmpeg"] and d["ffprobe"] else 1
+
+
+def cmd_encode(a: argparse.Namespace) -> int:
+    _need_ffmpeg()
+    opts = {
+        "mode": a.mode, "codec": a.codec, "profile": a.profile, "crf": a.crf, "preset": a.preset,
+        "target_mb": a.size, "audio_kbps": a.audio_kbps, "safety_margin_pct": a.margin,
+        "target_vmaf": a.vmaf, "content_tune": a.tune, "scale_to": a.scale,
+        "denoise": a.denoise, "deblock": a.deblock, "sharpen": a.sharpen, "color": a.color,
+        "hdr_sdr": a.hdr_to_sdr, "interp": a.interpolate, "grain_removal": a.grain, "deband": a.deband,
+        "strict_vbv": a.strict_vbv, "eight_bit": a.eight_bit, "compute_metrics": not a.no_metrics,
+        "logo_pos": a.logo_pos, "logo_scale": a.logo_scale,
+    }
+    opts = {k: v for k, v in opts.items() if v is not None}
+    try:
+        P.normalize_options(opts)
+    except ValueError as e:
+        sys.exit(f"ERROR: {e}")
+    logo = _paths([a.logo])[0] if a.logo else None
+    out_dir = Path(a.out_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rc = 0
+    for src in _paths(a.inputs):
+        print(f"\n▶ {src.name}", file=sys.stderr)
+        try:
+            r = P.run_encode(src, opts, logo=logo, progress=_bar)
+        except P.TaskError as e:
+            _endbar()
+            print(f"  ✖ {e}", file=sys.stderr)
+            if e.tail:
+                print("\n".join("    " + l for l in e.tail.splitlines()[-15:]), file=sys.stderr)
+            rc = 1
+            continue
+        _endbar()
+        dest = out_dir / r["output"]
+        shutil.copy2(r["output_path"], dest)
+        m = r["metrics"]
+        vm = m.get("VMAF", m.get("VMAF_proxy"))
+        line = f"  ✔ {dest}  ·  {r['size_mb']:.2f} MB (source {r['source_mb']:.2f} MB, saved {r['saved_pct']:.1f}%)  ·  {r['encoder']}"
+        print(line)
+        if r.get("crf") is not None:
+            print(f"    CRF {r['crf']}" + (f"  ·  VMAF {vm:.1f}{'' if 'VMAF' in m else ' (proxy)'}" if vm else ""))
+        if r.get("target"):
+            t = r["target"]
+            print(f"    target {t['target_mb']} MB → {t['actual_mb']} MB in {t['attempts']} attempt(s) · {'met' if t['met_target'] else 'NOT met'}")
+            rc = rc or (0 if t["met_target"] else 3)
+        if r["warning"]:
+            print(f"    ⚠ {r['warning']}")
+    return rc
+
+
+def cmd_qc(a: argparse.Namespace) -> int:
+    _need_ffmpeg()
+    src = _paths([a.input])[0]
+    try:
+        rep = P.run_qc_task(src, a.spec, a.full, _bar)
+    except (P.TaskError, ValueError) as e:
+        _endbar()
+        sys.exit(f"ERROR: {e}")
+    _endbar()
+    icon = {"pass": "✔", "warn": "!", "fail": "✖"}
+    for c in rep["checks"]:
+        print(f"  {icon[c['status']]} {c['category']:<10} {c['check']:<26} {c['detail']}")
+    print(f"\nVerdict: {rep['verdict']}  ({rep['n_pass']} pass · {rep['n_warn']} warn · {rep['n_fail']} fail) — spec: {rep['spec']}")
+    if a.json:
+        Path(a.json).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        print(f"JSON report: {a.json}")
+    return 1 if rep["verdict"] == "FAIL" else 0
+
+
+def cmd_abr(a: argparse.Namespace) -> int:
+    _need_ffmpeg()
+    src = _paths([a.input])[0]
+    try:
+        r = P.run_abr(src, a.format, a.audio_kbps, a.per_title, a.vmaf, a.sample, _bar)
+    except (P.TaskError, ValueError) as e:
+        _endbar()
+        sys.exit(f"ERROR: {e}")
+    _endbar()
+    out_dir = Path(a.out_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / r["zip"]
+    shutil.copy2(r["zip_path"], dest)
+    print(f"ABR package: {dest}  ({len(r['files'])} files)")
+    for e in r["errors"]:
+        print(f"  ⚠ {e}")
+    return 0
+
+
+def cmd_metrics(a: argparse.Namespace) -> int:
+    _need_ffmpeg()
+    ref, dist = _paths([a.reference, a.distorted])
+    try:
+        r = P.run_metrics(ref, dist, a.full, _bar)
+    except (P.TaskError, ValueError) as e:
+        _endbar()
+        sys.exit(f"ERROR: {e}")
+    _endbar()
+    m = r["metrics"]
+    print(f"window: {r['window']}")
+    for k in ("VMAF", "VMAF_proxy", "VMAF_harmonic", "SSIM", "PSNR"):
+        if k in m:
+            print(f"  {k:<14}{m[k]:.4f}")
+    if not r["true_vmaf"]:
+        print("  (libvmaf not available in this FFmpeg build — VMAF_proxy is estimated from SSIM)")
+    return 0
+
+
+def cmd_sweep(a: argparse.Namespace) -> int:
+    _need_ffmpeg()
+    src = _paths([a.input])[0]
+    try:
+        r = P.run_sweep(src, a.codec, a.profile, a.start, a.end, a.step, None if a.sample == "full" else float(a.sample), _bar)
+    except (P.TaskError, ValueError) as e:
+        _endbar()
+        sys.exit(f"ERROR: {e}")
+    _endbar()
+    print(f"{'CRF':>4} {'Size MB':>9} {'kbps':>7} {'PSNR':>7} {'SSIM':>7} {'VMAF':>7}")
+    for i, row in enumerate(r["rows"]):
+        f = lambda v, n=2: f"{v:.{n}f}" if v is not None else "—"
+        mark = "  ← knee" if i == r["knee_index"] else ""
+        print(f"{row['crf']:>4} {row['size_mb']:>9.2f} {row['bitrate_kbps']:>7} {f(row['psnr']):>7} {f(row['ssim'], 4):>7} {f(row['vmaf'], 1):>7}{mark}")
+    if r["knee_crf"] is not None:
+        print(f"\nBest value-for-size CRF ≈ {r['knee_crf']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="videoforge", description="VideoForge Studio — local video optimization (no Streamlit, no pip dependencies).")
+    ap.add_argument("--version", action="version", version=f"VideoForge {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("serve", help="start the local web UI")
+    s.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1 = this machine only)")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--token", help="require this access token (auto-generated when binding to the network)")
+    s.add_argument("--workers", type=int, default=1, help="jobs to run at the same time (default 1; FFmpeg already uses all cores)")
+    s.add_argument("--max-upload-mb", type=int, default=4096)
+    s.add_argument("--open", action="store_true", help="open the browser automatically")
+    s.add_argument("--verbose", action="store_true")
+    s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("doctor", help="check FFmpeg and list supported features")
+    s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("encode", help="encode one or more files")
+    s.add_argument("inputs", nargs="+")
+    s.add_argument("--mode", choices=["crf", "auto", "target"], default="crf",
+                   help="crf = fixed quality · auto = find CRF for a VMAF target · target = exact file size")
+    s.add_argument("--codec", help="h264 | hevc | av1 (default: the profile's codec; h264 for target mode)")
+    s.add_argument("--profile", help="smallest | balanced | high | archive | fast | social")
+    s.add_argument("--crf", type=int)
+    s.add_argument("--preset")
+    s.add_argument("--size", type=float, help="target size in MiB (mode=target)")
+    s.add_argument("--audio-kbps", type=int)
+    s.add_argument("--margin", type=float, help="safety margin %% for target mode (1-15, default 3)")
+    s.add_argument("--vmaf", type=int, help="target VMAF for mode=auto (80-98, default 93)")
+    s.add_argument("--tune", help="Auto | Film / live-action | Animation | Screen / UGC-graphics | Grain-heavy")
+    s.add_argument("--scale", help="Source | 480p | 720p | 1080p | 2160p")
+    for flag in ("denoise", "deblock", "sharpen", "color", "grain", "deband", "strict-vbv", "interpolate", "hdr-to-sdr"):
+        s.add_argument(f"--{flag}", action="store_true", default=None)
+    s.add_argument("--eight-bit", action="store_true", default=None, help="force 8-bit HEVC/AV1 for maximum device compatibility")
+    s.add_argument("--logo", help="PNG/JPEG/WebP watermark (crf/auto modes)")
+    s.add_argument("--logo-pos")
+    s.add_argument("--logo-scale", type=int)
+    s.add_argument("--no-metrics", action="store_true", help="skip the PSNR/SSIM/VMAF check after encoding")
+    s.add_argument("-o", "--out-dir", default="videoforge_output")
+    s.set_defaults(fn=cmd_encode)
+
+    s = sub.add_parser("qc", help="file-based QC against a delivery spec")
+    s.add_argument("input")
+    s.add_argument("--spec", default="web", help="web | broadcast hd | atsc | archive (or the full spec name)")
+    s.add_argument("--full", action="store_true", help="scan the whole file (default: first 60 s)")
+    s.add_argument("--json", help="write the report to this JSON file")
+    s.set_defaults(fn=cmd_qc)
+
+    s = sub.add_parser("abr", help="build an HLS / DASH ladder")
+    s.add_argument("input")
+    s.add_argument("--format", default="hls", choices=["hls", "dash", "both"])
+    s.add_argument("--audio-kbps", type=int, default=128)
+    s.add_argument("--per-title", default="none", choices=["none", "fast", "measured"])
+    s.add_argument("--vmaf", type=int, default=93)
+    s.add_argument("--sample", type=int, default=8, help="probe length in seconds for --per-title measured")
+    s.add_argument("-o", "--out-dir", default="videoforge_output")
+    s.set_defaults(fn=cmd_abr)
+
+    s = sub.add_parser("metrics", help="PSNR / SSIM / VMAF between two files")
+    s.add_argument("reference")
+    s.add_argument("distorted")
+    s.add_argument("--full", action="store_true")
+    s.set_defaults(fn=cmd_metrics)
+
+    s = sub.add_parser("sweep", help="CRF sweep with knee detection")
+    s.add_argument("input")
+    s.add_argument("--codec", default="h264")
+    s.add_argument("--profile", default="balanced")
+    s.add_argument("--start", type=int, default=22)
+    s.add_argument("--end", type=int, default=38)
+    s.add_argument("--step", type=int, default=4)
+    s.add_argument("--sample", default="60", help="seconds of video to sweep, or 'full'")
+    s.set_defaults(fn=cmd_sweep)
+    return ap
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.fn(args) or 0)
+    except KeyboardInterrupt:
+        sys.stderr.write("\nInterrupted.\n")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
