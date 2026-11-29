@@ -1,0 +1,314 @@
+"""
+End-to-end tests for VideoForge (single file, no Streamlit, no pip dependencies).
+
+Run from the folder that contains videoforge.py:      python -m unittest -v test_videoforge
+Needs ffmpeg + ffprobe on PATH. Takes ~1-2 minutes (it really encodes tiny clips).
+
+Created using Anthropic Claude. Keep on internal versions until a human has reviewed and
+verified the content.
+"""
+import http.client
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+_TMP = tempfile.mkdtemp(prefix="vf_test_")
+os.environ["VIDEOFORGE_WORK_DIR"] = os.path.join(_TMP, "work")
+
+import videoforge as V                       # noqa: E402  (the single-file app)
+C = SV = V                                   # engine and server live in the same module now
+cli = V.main
+
+CLIP = Path(_TMP) / "clip.mp4"
+
+
+def make_clip(path: Path, seconds: int = 8, size: str = "480x270", audio: bool = True) -> None:
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30"]
+    if audio:
+        cmd += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
+    cmd += ["-t", str(seconds), "-c:v", "libx264", "-pix_fmt", "yuv420p"] + (["-c:a", "aac"] if audio else ["-an"]) + [str(path)]
+    subprocess.run(cmd, check=True)
+
+
+def tiny_png() -> bytes:
+    def ch(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+            + ch(b"IDAT", zlib.compress(b"\x00" + b"\xff\x00\x00" * 4)) + ch(b"IEND", b""))
+
+
+class Client:
+    def __init__(self, port: int, host: str = "127.0.0.1") -> None:
+        self.port, self.host, self.cookie = port, host, None
+
+    def req(self, method, path, body=None, headers=None, raw=False):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=60)
+        h = {"X-VideoForge": "1"} if method == "POST" else {}
+        h.update(headers or {})
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+            h["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=h)
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        if raw:
+            return r.status, dict(r.getheaders()), data
+        try:
+            return r.status, json.loads(data.decode() or "{}")
+        except Exception:
+            return r.status, data
+
+    def upload(self, name, data, kind="video"):
+        return self.req("POST", f"/api/upload?name={name}&kind={kind}", body=data)
+
+    def run_job(self, body, timeout=240):
+        st, j = self.req("POST", "/api/jobs", body)
+        assert st == 201, (st, j)
+        end = time.time() + timeout
+        while time.time() < end:
+            _, j = self.req("GET", f"/api/jobs/{j['id']}")
+            if j["state"] in ("done", "error", "cancelled"):
+                return j
+            time.sleep(0.4)
+        raise TimeoutError(body)
+
+
+class E2E(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        make_clip(CLIP)
+        cls.httpd, cls.app = SV.create_server("127.0.0.1", 0, None, 1, max_upload_mb=64)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.c = Client(cls.port)
+        st, cls.vid = cls.c.upload("clip.mp4", CLIP.read_bytes())
+        assert st == 201, cls.vid
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.jobs.cancel_all()
+        cls.httpd.shutdown()
+
+    # ---- independence ------------------------------------------------------
+    def test_00_no_third_party_imports(self):
+        for banned in ("streamlit", "numpy", "pandas", "PIL"):
+            self.assertNotIn(banned, sys.modules, f"{banned} must not be imported")
+
+    def test_00b_keepalive_bodies_are_consumed(self):
+        """Regression: POSTs whose handler ignores the body (cancel/delete) used to corrupt the next
+        request on the same keep-alive connection (browsers reuse connections)."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        h = {"X-VideoForge": "1", "Content-Type": "application/json"}
+        for path in ("/api/jobs/0123456789/cancel", "/api/files/0123456789ab/delete"):
+            conn.request("POST", path, body=b"{}", headers=h)
+            r = conn.getresponse(); r.read()
+            self.assertIn(r.status, (200, 404), path)
+            conn.request("GET", "/api/info", headers={})          # same connection
+            r2 = conn.getresponse(); body = r2.read()
+            self.assertEqual(r2.status, 200, f"next request on the connection was corrupted after {path}: {body[:80]!r}")
+        conn.close()
+
+    # ---- basics ------------------------------------------------------------
+    def test_01_ui_and_info(self):
+        st, hdr, body = self.c.req("GET", "/", raw=True)
+        self.assertEqual(st, 200)
+        self.assertIn(b"VideoForge Studio", body)
+        self.assertIn("Content-Security-Policy", hdr)
+        st, info = self.c.req("GET", "/api/info")
+        self.assertEqual(st, 200)
+        self.assertTrue(info["diagnostics"]["ffmpeg"])
+        self.assertEqual(len(info["profiles"]), 6)
+
+    # ---- security ----------------------------------------------------------
+    def test_02_security_gate(self):
+        st, _ = self.c.req("GET", "/api/info", headers={"Host": "evil.example.com"})
+        self.assertEqual(st, 403, "DNS-rebinding host must be refused")
+        st, _ = self.c.req("POST", "/api/jobs", {}, headers={"X-VideoForge": ""})
+        self.assertEqual(st, 403, "POST without CSRF header must be refused")
+        st, _ = self.c.req("POST", "/api/jobs", {}, headers={"Origin": "http://evil.example.com"})
+        self.assertEqual(st, 403, "cross-origin POST must be refused")
+        for p in ("/outputs/..%2f..%2fetc%2fpasswd", "/outputs/../../etc/passwd", "/files/../../etc/passwd", "/api/log/..%2fx"):
+            st, _ = self.c.req("GET", p)
+            self.assertIn(st, (400, 404), p)
+
+    def test_03_token_mode(self):
+        httpd, app = SV.create_server("127.0.0.1", 0, "s3cret", 1)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            c = Client(httpd.server_address[1])
+            st, _ = c.req("GET", "/api/info")
+            self.assertEqual(st, 401)
+            st, hdr, _ = c.req("GET", "/?token=s3cret", raw=True)
+            self.assertEqual(st, 302)
+            self.assertIn("vf_token=s3cret", hdr.get("Set-Cookie", ""))
+            c.cookie = "vf_token=s3cret"
+            st, _ = c.req("GET", "/api/info")
+            self.assertEqual(st, 200)
+            st, _ = Client(httpd.server_address[1]).req("GET", "/?token=wrong")
+            self.assertEqual(st, 401)
+        finally:
+            httpd.shutdown()
+        h2, a2 = SV.create_server("0.0.0.0", 0, None, 1)   # network bind must auto-require a token
+        try:
+            self.assertTrue(a2.token)
+        finally:
+            h2.server_close()
+
+    # ---- uploads -----------------------------------------------------------
+    def test_04_upload_validation(self):
+        st, j = self.c.upload("evil.mp4", b"#EXTM3U\n#EXTINF:4,\nfile:///etc/passwd\n")
+        self.assertEqual(st, 400, j)
+        st, j = self.c.upload("junk.mp4", b"not a video" * 50)
+        self.assertEqual(st, 400)
+        st, j = self.c.upload("notes.txt", b"hello")
+        self.assertEqual(st, 400)
+        st, j = self.c.upload("fake.png", b"#EXTM3U", kind="image")
+        self.assertEqual(st, 400)
+        st, j = self.c.upload("logo.png", tiny_png(), kind="image")
+        self.assertEqual(st, 201, j)
+        # size limit (server created with 64 MB; spin a 1 MB one)
+        httpd, app = SV.create_server("127.0.0.1", 0, None, 1, max_upload_mb=1)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            try:
+                st, j = Client(httpd.server_address[1]).upload("big.mp4", b"\0" * (2 * 1048576))
+                self.assertEqual(st, 413)
+            except (BrokenPipeError, ConnectionResetError):
+                pass   # server refused the oversized body before reading it — also correct
+        finally:
+            httpd.shutdown()
+
+    def test_05_range_streaming(self):
+        fid = self.vid["id"]
+        size = CLIP.stat().st_size
+        st, hdr, body = self.c.req("GET", f"/files/{fid}", headers={"Range": "bytes=0-99"}, raw=True)
+        self.assertEqual((st, len(body)), (206, 100))
+        self.assertEqual(hdr["Content-Range"], f"bytes 0-99/{size}")
+        st, hdr, body = self.c.req("GET", f"/files/{fid}", headers={"Range": "bytes=-50"}, raw=True)
+        self.assertEqual((st, len(body)), (206, 50))
+        st, _, _ = self.c.req("GET", f"/files/{fid}", headers={"Range": f"bytes={size + 10}-"}, raw=True)
+        self.assertEqual(st, 416)
+        st, _, body = self.c.req("GET", f"/files/{fid}", raw=True)
+        self.assertEqual((st, len(body)), (200, size))
+
+    # ---- jobs --------------------------------------------------------------
+    def _encode(self, options, **extra):
+        j = self.c.run_job({"type": "encode", "file_id": self.vid["id"], "options": options, **extra})
+        self.assertEqual(j["state"], "done", j.get("error"))
+        r = j["result"]
+        st, _, data = self.c.req("GET", r["url"], raw=True)
+        self.assertEqual(st, 200)
+        self.assertGreater(len(data), 1000)
+        return r
+
+    def test_10_encode_crf(self):
+        r = self._encode({"mode": "crf", "codec": "h264", "profile": "balanced"})
+        self.assertEqual(r["crf"], 26, "H.264 Balanced default CRF")
+        self.assertIn("SSIM", r["metrics"])
+
+    def test_11_encode_auto_crf(self):
+        r = self._encode({"mode": "auto", "codec": "h264", "target_vmaf": 93, "compute_metrics": False})
+        self.assertIn("auto_crf", r)
+        self.assertTrue(16 <= r["crf"] <= 40)
+
+    def test_12_encode_target_size(self):
+        r = self._encode({"mode": "target", "codec": "h264", "target_mb": 1.0, "audio_kbps": 64, "compute_metrics": False})
+        self.assertTrue(r["target"]["met_target"])
+        self.assertLessEqual(r["size_mb"], 1.0)
+
+    def test_13_encode_with_logo_and_8bit_hevc(self):
+        _, files = self.c.req("GET", "/api/files")
+        logo = [f for f in files["files"] if f["kind"] == "image"][0]
+        r = self._encode({"mode": "crf", "codec": "hevc", "profile": "fast", "eight_bit": True, "compute_metrics": False}, logo_id=logo["id"])
+        self.assertEqual(r["pix_fmt"], "yuv420p")
+
+    def test_14_bad_options(self):
+        st, j = self.c.req("POST", "/api/jobs", {"type": "encode", "file_id": self.vid["id"], "options": {"mode": "crf", "crf": 999}})
+        self.assertEqual(st, 400, j)
+        st, j = self.c.req("POST", "/api/jobs", {"type": "encode", "file_id": "nope", "options": {}})
+        self.assertEqual(st, 404)
+        st, j = self.c.req("POST", "/api/jobs", {"type": "rm -rf"})
+        self.assertEqual(st, 400)
+
+    def test_20_metrics_and_qc(self):
+        out = self._encode({"mode": "crf", "codec": "h264", "compute_metrics": False})
+        j = self.c.run_job({"type": "metrics", "ref_id": self.vid["id"], "dist_id": out["output_id"]})
+        self.assertEqual(j["state"], "done", j.get("error"))
+        self.assertGreater(j["result"]["metrics"]["SSIM"], 0.9)
+        j = self.c.run_job({"type": "qc", "file_id": self.vid["id"], "spec": "🌐 Web / VOD Generic"})
+        self.assertEqual(j["state"], "done", j.get("error"))
+        self.assertIn(j["result"]["verdict"], ("PASS", "WARNING", "FAIL"))
+        self.assertGreater(len(j["result"]["checks"]), 10)
+
+    def test_21_abr_and_sweep_and_batch(self):
+        j = self.c.run_job({"type": "abr", "file_id": self.vid["id"], "format": "both", "per_title": "fast"})
+        self.assertEqual(j["state"], "done", j.get("error"))
+        self.assertIn("master.m3u8", j["result"]["manifests"])
+        self.assertIn("manifest.mpd", j["result"]["manifests"])
+        st, _, data = self.c.req("GET", j["result"]["zip_url"], raw=True)
+        self.assertEqual((st, data[:2]), (200, b"PK"))
+        j = self.c.run_job({"type": "sweep", "file_id": self.vid["id"], "codec": "h264", "start": 24, "end": 36, "step": 6, "sample": 30})
+        self.assertEqual(j["state"], "done", j.get("error"))
+        self.assertEqual(len(j["result"]["rows"]), 3)
+        j = self.c.run_job({"type": "batch", "file_ids": [self.vid["id"]], "options": {"mode": "crf", "codec": "h264", "profile": "fast"}})
+        self.assertEqual(j["state"], "done", j.get("error"))
+        self.assertEqual(j["result"]["rows"][0]["status"], "done")
+
+    # ---- cancellation ------------------------------------------------------
+    def test_30_cancel_kills_ffmpeg(self):
+        long_clip = Path(_TMP) / "long.mp4"
+        make_clip(long_clip, seconds=40, size="1280x720")
+        st, big = self.c.upload("long.mp4", long_clip.read_bytes())
+        self.assertEqual(st, 201)
+        st, job = self.c.req("POST", "/api/jobs", {"type": "encode", "file_id": big["id"], "options": {"mode": "crf", "codec": "av1", "profile": "archive", "compute_metrics": False}})
+        self.assertEqual(st, 201)
+        for _ in range(60):                      # wait until it is really encoding
+            _, j = self.c.req("GET", f"/api/jobs/{job['id']}")
+            if j["state"] == "running" and j["progress"] > 0:
+                break
+            time.sleep(0.25)
+        self.assertEqual(j["state"], "running")
+        t0 = time.time()
+        self.c.req("POST", f"/api/jobs/{job['id']}/cancel")
+        for _ in range(40):
+            _, j = self.c.req("GET", f"/api/jobs/{job['id']}")
+            if j["state"] == "cancelled":
+                break
+            time.sleep(0.25)
+        self.assertEqual(j["state"], "cancelled")
+        self.assertLess(time.time() - t0, 10)
+        time.sleep(0.5)
+        left = subprocess.run(["pgrep", "-f", str(C.WORK)], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(left, "", "no ffmpeg process may survive a cancel")
+
+    # ---- CLI ---------------------------------------------------------------
+    def test_40_cli(self):
+        out = Path(_TMP) / "cli_out"
+        rc = cli(["encode", str(CLIP), "--mode", "target", "--size", "1.0", "--audio-kbps", "64", "--no-metrics", "-o", str(out)])
+        self.assertEqual(rc, 0)
+        outs = list(out.glob("*.mp4"))
+        self.assertEqual(len(outs), 1)
+        self.assertLessEqual(outs[0].stat().st_size / 1048576, 1.0)
+        rc = cli(["qc", str(CLIP), "--spec", "web", "--json", str(Path(_TMP) / "qc.json")])
+        self.assertIn(rc, (0, 1))
+        self.assertIn("checks", json.loads((Path(_TMP) / "qc.json").read_text()))
+        rc = cli(["metrics", str(CLIP), str(outs[0])])
+        self.assertEqual(rc, 0)
+        self.assertEqual(cli(["doctor"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
